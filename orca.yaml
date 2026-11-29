@@ -1,0 +1,3 @@
+scripts:
+  # 每次新建工作区时自动编译一遍，让 Agent 一开始就知道代码能否编译通过
+  setup: swift build
