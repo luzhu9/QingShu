@@ -30,8 +30,8 @@ enum Theme {
         light: NSColor(white: 0.0, alpha: 0.05)
     )
     static let rowHover = dynamic(
-        dark: NSColor(white: 1.0, alpha: 0.05),
-        light: NSColor(white: 0.0, alpha: 0.035)
+        dark: NSColor(white: 1.0, alpha: 0.03),
+        light: NSColor(white: 0.0, alpha: 0.022)
     )
     static let footerBackground = dynamic(
         dark: NSColor(white: 0.0, alpha: 0.18),
@@ -173,21 +173,38 @@ final class HairlineView: NSView {
 @MainActor
 final class KeycapView: NSView {
     private let label = NSTextField(labelWithString: "")
+    /// Key glyphs drawn as SF Symbols: text glyphs like ↩ sit high in the font and look off-center in a keycap.
+    private static let symbols: [String: String] = [
+        "↩": "return", "⌘": "command", "⌥": "option", "⇧": "shift", "⌃": "control",
+        "⇥": "arrow.right.to.line", "⌫": "delete.left", "⌦": "delete.right", "⎋": "escape",
+        "←": "arrow.left", "→": "arrow.right", "↑": "arrow.up", "↓": "arrow.down"
+    ]
     init(_ text: String) {
         super.init(frame: .zero)
         wantsLayer = true
-        label.stringValue = text
-        label.font = .systemFont(ofSize: 10.5, weight: .medium)
-        label.textColor = NSColor.labelColor.withAlphaComponent(0.78)
-        label.alignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
+        let content: NSView
+        if let name = Self.symbols[text], let image = NSImage(systemSymbolName: name, accessibilityDescription: text) {
+            let icon = NSImageView(image: image)
+            icon.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
+            icon.contentTintColor = NSColor.labelColor.withAlphaComponent(0.78)
+            icon.setAccessibilityLabel(text)
+            content = icon
+        } else {
+            label.stringValue = text
+            label.font = .systemFont(ofSize: 10.5, weight: .medium)
+            label.textColor = NSColor.labelColor.withAlphaComponent(0.78)
+            label.alignment = .center
+            content = label
+        }
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 20),
             widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+            content.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 5),
+            content.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -5),
+            content.centerXAnchor.constraint(equalTo: centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
     required init?(coder: NSCoder) { nil }

@@ -56,7 +56,10 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     private let change: (Configuration) -> Bool
     private let suspend: (Bool) -> Void
     private let retry: () -> Void
+    private let health: () -> HotkeyHealth
     private let configURL: URL
+    private var lastHealth: HotkeyHealth?
+    private var healthTimer: Timer?
 
     private let sidebarSearch = NSSearchField()
     private let sidebarStack = NSStackView()
@@ -77,16 +80,25 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     // Exposed for live updates while recording
     private weak var activeHotkeyButton: NSButton?
     private weak var activeHotkeyHint: NSTextField?
+    /// Modifiers seen during this recording; flagsChanged always reaches us even when the final key is taken elsewhere.
+    private var recordingSeen = Set<Modifier>()
+    /// Models offered by a local Magpie gateway; empty when none answered, nil before the first check.
+    private var magpieModels: [String]?
+    private var magpieChecking = false
+    /// One-line note under a shortcut row after a change: conflicts, duplicates.
+    private var notices: [String: (text: String, warning: Bool)] = [:]
 
     init(read: @escaping () -> (Configuration, String),
          change: @escaping (Configuration) -> Bool,
          suspend: @escaping (Bool) -> Void,
          retry: @escaping () -> Void,
+         health: @escaping () -> HotkeyHealth = { .noBindings },
          configURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu/config.json")) {
         self.read = read
         self.change = change
         self.suspend = suspend
         self.retry = retry
+        self.health = health
         self.configURL = configURL
 
         super.init(
@@ -104,6 +116,23 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
 
         configureLayout()
         selectPage(.general)
+        startHealthWatch()
+    }
+
+    // While the guide matters, re-check once a second so granting in System Settings turns it green here.
+    private func startHealthWatch() {
+        healthTimer?.invalidate()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollHealth() }
+        }
+    }
+
+    private func pollHealth() {
+        guard isVisible, !recording else { return }
+        let before = health()
+        if before == .needsPermission || before == .needsRelaunch { retry() }
+        let now = health()
+        if now != lastHealth { refreshUI() }
     }
 
     private func configureLayout() {
@@ -366,6 +395,7 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         }
 
         let (config, status) = read()
+        lastHealth = health()
         switch selectedPage {
         case .general: buildGeneralPage(config: config, status: status)
         case .launcher: buildLauncherPage(config: config)
@@ -396,6 +426,19 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     // MARK: - Pages
 
     private func buildGeneralPage(config: Configuration, status: String) {
+        if let health = lastHealth, health == .needsPermission || health == .needsRelaunch {
+            buildHotkeyGuide(health)
+        }
+        let appearanceSeg = NSSegmentedControl(labels: ["跟随系统", "深色", "浅色"], trackingMode: .selectOne, target: self, action: #selector(changeAppearance(_:)))
+        appearanceSeg.selectedSegment = AppearancePreference.allCases.firstIndex(of: config.appearance) ?? 0
+        addSectionHeader("外观")
+        addCard([makeControlRow(title: "主题外观", subtitle: "控制启动器、轮盘与设置窗口的明暗风格", control: appearanceSeg)])
+
+        addSectionHeader("运行状态")
+        addCard([makeStatusSummaryRow(status: status)])
+    }
+
+    private func buildLauncherPage(config: Configuration) {
         addCard([
             makeToggleRow(
                 title: "启用启动器",
@@ -404,33 +447,20 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
             ) { [weak self] on in
                 self?.mutate { $0.enabled["launcher"] = on }
             },
+            makeHotkeyRow(title: "打开启动器", config: config),
             makeToggleRow(
                 title: "失去焦点时自动关闭",
                 subtitle: "点击窗口外部或切回其他应用时收起启动器",
                 isOn: config.dismissOnBlur
             ) { [weak self] on in
                 self?.mutate { $0.dismissOnBlur = on }
-            },
-            makeHotkeyRow(title: "启动器全局快捷键", config: config)
+            }
         ])
 
-        addSectionHeader("外观")
+        addSectionHeader("窗口")
+        addCard([makeWindowModeRow(current: config.launcherMode)])
 
-        let appearanceSeg = NSSegmentedControl(labels: ["跟随系统", "深色", "浅色"], trackingMode: .selectOne, target: self, action: #selector(changeAppearance(_:)))
-        appearanceSeg.selectedSegment = AppearancePreference.allCases.firstIndex(of: config.appearance) ?? 0
-
-        let modeSection = makeWindowModeRow(current: config.launcherMode)
-
-        addCard([
-            makeControlRow(title: "主题外观", subtitle: "控制启动器与设置窗口的明暗风格", control: appearanceSeg),
-            modeSection
-        ])
-
-        addSectionHeader("运行状态")
-        addCard([makeStatusSummaryRow(status: status)])
-    }
-
-    private func buildLauncherPage(config: Configuration) {
+        addSectionHeader("搜索内容")
         addCard([
             makeToggleRow(
                 title: "自动同时搜索本地文件",
@@ -503,43 +533,231 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     }
 
     private func buildPermissionsPage(status: String) {
+        buildHotkeyGuide(lastHealth ?? .noBindings)
+        addSectionHeader("按需权限")
         addCard([
+            makeInfoRow(title: "启动器和组合键快捷键", subtitle: "如 ⌥Space。用系统快捷键注册，不需要任何权限。", trailing: "无需权限"),
             makePermissionRow(
                 title: PermissionCenter.controlTitle,
-                subtitle: "窗口布局、全局快捷键和划词使用此权限（Accessibility）。",
+                subtitle: "只在用窗口布局、划词或「连按修饰键」快捷键时需要。",
                 granted: PermissionCenter.accessibilityGranted,
                 action: #selector(openAX)
             ),
             makePermissionRow(
-                title: "输入监控 (Input Monitoring)",
-                subtitle: "部分 macOS 版本需要此项才能接收全局键盘事件",
-                granted: PermissionCenter.inputMonitoringGranted,
-                action: #selector(openInput)
-            ),
-            makePermissionRow(
-                title: "屏幕录制 (Screen Recording)",
-                subtitle: "首次截取屏幕时需要。识别剪贴板图片可直接使用。",
+                title: "屏幕录制",
+                subtitle: "只在截取屏幕时需要。识别剪贴板图片不需要。",
                 granted: PermissionCenter.screenCaptureGranted,
                 action: #selector(openScreenCapture)
             )
         ])
 
-        let reveal = ClosureButton(title: "定位当前 App") { PermissionCenter.revealRunningCopy() }
-        addSectionHeader("授权对象")
-        addCard([makeControlRow(title: "当前运行的轻枢", subtitle: Bundle.main.bundleURL.path, control: reveal)])
-        addSectionHeader("热键监听状态")
-        addCard([makeStatusSummaryRow(status: status)])
+    }
+
+    private func views(in root: NSView) -> [NSTextField] {
+        ((root as? NSTextField).map { [$0] } ?? []) + root.subviews.flatMap { views(in: $0) }
+    }
+
+
+    // MARK: - Hotkey permission guide
+
+    private func buildHotkeyGuide(_ health: HotkeyHealth) {
+        let copy = PermissionCenter.runningCopy
+        let pane = PermissionCenter.controlTitle
+        // A view can only live in one row, so build fresh buttons each time.
+        let locateButtons: () -> [NSView] = { [weak self] in
+            let reveal = ClosureButton(title: "在访达中显示") { PermissionCenter.revealRunningCopy() }
+            let copyPath = ClosureButton(title: "拷贝路径") { [weak self] in
+                PermissionCenter.copyRunningPath(); self?.flash(title: "已拷贝路径")
+            }
+            for b in [reveal, copyPath] { b.controlSize = .small }
+            return copy.exists ? [reveal, copyPath] : [copyPath]
+        }
+        let identity = makeStepRow(
+            badge: nil, title: "当前运行的这一份轻枢",
+            subtitle: copy.summary, detail: copy.path,
+            buttons: locateButtons())
+
+        switch health {
+        case .running:
+            addCard([makeHeadlineRow(ok: true, title: "快捷键已生效",
+                                     subtitle: "你设置的快捷键都可以用了。"),
+                     identity])
+            return
+        case .noBindings:
+            addCard([makeInfoRow(title: "还没有设置全局快捷键",
+                                 subtitle: "在「快捷键」页录制一个后，这里会告诉你是否需要授权。", trailing: "无需权限"),
+                     identity])
+            return
+        case .recording:
+            addCard([makeInfoRow(title: "正在录制快捷键", subtitle: "录制期间暂停监听，结束后自动恢复。", trailing: "已暂停")])
+            return
+        case .needsRelaunch:
+            let relaunch = ClosureButton(title: "重开轻枢") { PermissionCenter.relaunch() }
+            addCard([makeHeadlineRow(ok: false, title: "已授权，还差重开一次",
+                                     subtitle: "macOS 已允许这份轻枢，但需要退出后重新打开才能开始监听快捷键。",
+                                     trailing: relaunch),
+                     identity])
+            return
+        case .needsPermission:
+            break
+        }
+
+        if !copy.exists {
+            let quit = ClosureButton(title: "退出轻枢") { NSApp.terminate(nil) }
+            addCard([makeHeadlineRow(ok: false, title: "这份轻枢的文件已被移动或删除",
+                                     subtitle: "正在运行的是旧位置上的轻枢，无法给它授权。请先退出，再从新位置双击打开轻枢，然后回到这里按步骤操作。",
+                                     trailing: quit),
+                     identity])
+            return
+        }
+
+        let open = ClosureButton(title: "打开系统设置") { PermissionCenter.openAccessibility() }
+        let relaunch = ClosureButton(title: "重开轻枢") { PermissionCenter.relaunch() }
+        for b in [open, relaunch] { b.controlSize = .small }
+        open.keyEquivalent = "\r"
+        guard copy.isAdhoc else {
+            // Stable signature: macOS recognises every update as the same app, so two steps are enough.
+            addCard([
+                makeHeadlineRow(ok: false, title: "连按修饰键的快捷键还没生效",
+                                subtitle: "组合键（如 ⌥Space）已经可以用；「连按修饰键」手势和窗口布局还需要「\(pane)」权限。授权一次即可，以后更新不用再授权。"),
+                makeStepRow(badge: "1", title: "打开系统设置",
+                            subtitle: "会直接跳到 隐私与安全性 → \(pane)。", detail: nil, buttons: [open]),
+                makeStepRow(badge: "2", title: "打开「轻枢」右侧的开关",
+                            subtitle: "如果开关已经开着却没变绿，把它关掉再打开；仍不行就选中它点「−」删掉，回到这里重新点「打开系统设置」。系统提示需要重开时，点「重开轻枢」。",
+                            detail: nil, buttons: [relaunch])
+            ])
+            return
+        }
+        addCard([
+            makeHeadlineRow(ok: false, title: "连按修饰键的快捷键还没生效",
+                            subtitle: "组合键（如 ⌥Space）已经可以用；「连按修饰键」手势还需要「\(pane)」权限。这是测试版签名，系统按每次编译单独记授权，按下面 4 步操作。"),
+            makeStepRow(badge: "1", title: "打开系统设置",
+                        subtitle: "会直接跳到 隐私与安全性 → \(pane)。", detail: nil, buttons: [open]),
+            makeStepRow(badge: "2", title: "删掉列表里所有「轻枢」",
+                        subtitle: "列表里的「轻枢」可能是旧编译的，即使开着也不作数。逐个选中后点下方的「−」，全部删掉。",
+                        detail: nil, buttons: []),
+            makeStepRow(badge: "3", title: "点「＋」，添加下面这一份",
+                        subtitle: "在弹出的选择窗口里按 ⌘⇧G，粘贴路径后回车；也可以点「在访达中显示」，把选中的轻枢直接拖进列表。",
+                        detail: copy.path, buttons: locateButtons()),
+            makeStepRow(badge: "4", title: "打开它右侧的开关",
+                        subtitle: "回到这里就能看到结果。如果系统提示需要退出重开，或开关已打开但这里一直没变绿，点「重开轻枢」。",
+                        detail: nil, buttons: [relaunch])
+        ])
+        addSectionHeader("核对信息")
+        addCard([identity])
+    }
+
+    private func flash(title: String) {
+        let old = detailTitle.stringValue
+        detailTitle.stringValue = title
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            if self?.detailTitle.stringValue == title { self?.detailTitle.stringValue = old }
+        }
+    }
+
+    private func makeStatusDot(ok: Bool, size: CGFloat = 8) -> NSView {
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = size / 2
+        dot.layer?.backgroundColor = (ok ? Theme.statusGreen : Theme.statusAmber).cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([dot.widthAnchor.constraint(equalToConstant: size), dot.heightAnchor.constraint(equalToConstant: size)])
+        return dot
+    }
+
+    private func makeHeadlineRow(ok: Bool, title: String, subtitle: String, trailing: NSView? = nil) -> NSView {
+        let row = NSView()
+        let dot = makeStatusDot(ok: ok, size: 10)
+        let titleField = NSTextField(labelWithString: title)
+        titleField.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleField.textColor = ok ? Theme.statusGreen : Theme.statusAmber
+        let sub = NSTextField(wrappingLabelWithString: subtitle)
+        sub.font = .systemFont(ofSize: 12)
+        sub.textColor = .secondaryLabelColor
+        let text = NSStackView(views: [titleField, sub])
+        text.orientation = .vertical; text.alignment = .leading; text.spacing = 3
+        var views: [NSView] = [dot, text]
+        if let trailing { trailing.setContentHuggingPriority(.required, for: .horizontal); views.append(trailing) }
+        for v in views { v.translatesAutoresizingMaskIntoConstraints = false; row.addSubview(v) }
+        var constraints = [
+            dot.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 16),
+            dot.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+            text.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 10),
+            text.topAnchor.constraint(equalTo: row.topAnchor, constant: 14),
+            text.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -14)
+        ]
+        if let trailing {
+            constraints += [trailing.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -16),
+                            trailing.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                            text.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -16)]
+        } else {
+            constraints.append(text.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -16))
+        }
+        NSLayoutConstraint.activate(constraints)
+        return row
+    }
+
+    /// Numbered step: badge, title, explanation, optional selectable monospaced detail, buttons underneath.
+    private func makeStepRow(badge: String?, title: String, subtitle: String, detail: String?, buttons: [NSView]) -> NSView {
+        let row = NSView()
+        let titleField = NSTextField(labelWithString: title)
+        titleField.font = .systemFont(ofSize: 13.5, weight: .medium)
+        let sub = NSTextField(wrappingLabelWithString: subtitle)
+        sub.font = .systemFont(ofSize: 11.5)
+        sub.textColor = .secondaryLabelColor
+        let text = NSStackView(views: [titleField, sub])
+        text.orientation = .vertical; text.alignment = .leading; text.spacing = 3
+        if let detail {
+            let path = NSTextField(wrappingLabelWithString: detail)
+            path.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            path.textColor = .labelColor
+            path.isSelectable = true
+            text.addArrangedSubview(path)
+            text.setCustomSpacing(6, after: sub)
+        }
+        if !buttons.isEmpty {
+            let bar = NSStackView(views: buttons)
+            bar.spacing = 8
+            text.addArrangedSubview(bar)
+            text.setCustomSpacing(8, after: text.arrangedSubviews[text.arrangedSubviews.count - 2])
+        }
+        text.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(text)
+        var leading = row.leadingAnchor, inset: CGFloat = 16
+        if let badge {
+            let circle = NSTextField(labelWithString: badge)
+            circle.font = .systemFont(ofSize: 11, weight: .bold)
+            circle.alignment = .center
+            circle.textColor = .white
+            circle.translatesAutoresizingMaskIntoConstraints = false
+            let holder = NSView(); holder.translatesAutoresizingMaskIntoConstraints = false
+            holder.wantsLayer = true; holder.layer?.backgroundColor = Theme.accent.cgColor; holder.layer?.cornerRadius = 10
+            holder.addSubview(circle); row.addSubview(holder)
+            NSLayoutConstraint.activate([
+                holder.widthAnchor.constraint(equalToConstant: 20), holder.heightAnchor.constraint(equalToConstant: 20),
+                holder.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 16),
+                holder.centerYAnchor.constraint(equalTo: titleField.centerYAnchor),
+                circle.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+                circle.centerYAnchor.constraint(equalTo: holder.centerYAnchor)
+            ])
+            leading = holder.trailingAnchor; inset = 10
+        }
+        NSLayoutConstraint.activate([
+            text.leadingAnchor.constraint(equalTo: leading, constant: inset),
+            text.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -16),
+            text.topAnchor.constraint(equalTo: row.topAnchor, constant: 12),
+            text.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -12)
+        ])
+        return row
     }
 
     private func buildAppsModulePage(config: Configuration) {
         addCard([
-            makeToggleRow(
-                title: "启用本地应用搜索",
-                subtitle: "读取访达真实图标与本地化名称，支持英文名与中文名双语检索",
-                isOn: config.enabled["launcher"] != false
-            ) { [weak self] on in
-                self?.mutate { $0.enabled["launcher"] = on }
-            },
+            makeInfoRow(
+                title: "本地应用搜索",
+                subtitle: "读取访达真实图标与本地化名称，支持英文名与中文名双语检索。随启动器开关一起启用或关闭。",
+                trailing: config.enabled["launcher"] != false ? "已启用" : "已关闭"
+            ),
             makeInfoRow(
                 title: "中文输入法兼容",
                 subtitle: "识别 markedText 组合状态，候选词未上屏时按回车仅上屏不误触发",
@@ -655,24 +873,74 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         addCard([makeToggleRow(title: "启用截图与 OCR", subtitle: "从菜单栏或启动器调用。快捷键可单独设置。", isOn: config.enabled["capture"] != false) { [weak self] enabled in
             self?.mutate { $0.enabled["capture"] = enabled }
         }])
-        addSectionHeader("翻译网关")
-        let endpoint = NSTextField(string: config.gatewayEndpoint)
-        endpoint.placeholderString = "完整的 Chat Completions URL"
-        let model = NSTextField(string: config.gatewayModel)
-        model.placeholderString = "网关提供的模型名"
-        for field in [endpoint, model] { field.widthAnchor.constraint(equalToConstant: 265).isActive = true }
-        let save = ClosureButton(title: "保存网关设置") { [weak self, weak endpoint, weak model] in
-            guard let endpoint, let model, (endpoint.currentEditor() as? NSTextView)?.hasMarkedText() != true, (model.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
-            self?.mutate {
-                $0.gatewayEndpoint = endpoint.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                $0.gatewayModel = model.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        addCard([makeControlRow(title: "兼容接口地址", subtitle: nil, control: endpoint),
-                 makeControlRow(title: "模型", subtitle: nil, control: model),
-                 makeControlRow(title: "仅发送选中或识别的文字", subtitle: "留空仍可截图和本地 OCR。", control: save)])
+        buildTranslateSection(config)
         addSectionHeader("快捷键")
         addCard(CaptureCommands.all.map { makeHotkeyRow(title: $0.title, config: config, command: $0.id) })
+    }
+
+    /// Translation: Magpie is picked up automatically; a custom AI endpoint or the system translator covers everyone else.
+    private func buildTranslateSection(_ config: Configuration) {
+        if magpieModels == nil && !magpieChecking { recheckMagpie() }
+        let custom = config.gatewayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status: String
+        if !custom.isEmpty { status = "自定义接口：\(URL(string: custom)?.host ?? custom) · \(config.gatewayModel.isEmpty ? "未填模型" : config.gatewayModel)" }
+        else if magpieChecking { status = "正在检测本机 Magpie…" }
+        else if magpieModels?.isEmpty == false { status = "本机 Magpie 网关，已自动接入，无需设置。" }
+        else if SystemTranslator.isAvailable { status = "系统自带翻译（离线）。打开 Magpie 或填写下面的 AI 接口后，还能用「解释选中文字」。" }
+        else { status = "还没有可用的翻译方式：打开 Magpie，或填写下面的 AI 接口。" }
+        let recheck = ClosureButton(title: "重新检测") { [weak self] in self?.recheckMagpie() }
+        recheck.controlSize = .small
+        var rows: [NSView] = [makeControlRow(title: "翻译方式", subtitle: status, control: recheck)]
+        if custom.isEmpty, let models = magpieModels, !models.isEmpty {
+            let popup = NSPopUpButton(); popup.addItems(withTitles: models)
+            let current = models.contains(config.gatewayModel) ? config.gatewayModel : MagpieGateway.preferred(models)
+            popup.selectItem(withTitle: current); popup.target = self; popup.action = #selector(pickMagpieModel(_:))
+            popup.widthAnchor.constraint(equalToConstant: 265).isActive = true
+            rows.append(makeControlRow(title: "模型", subtitle: "默认选了快一点、便宜一点的模型，翻译够用。", control: popup))
+        }
+        addSectionHeader("翻译")
+        addCard(rows)
+
+        addSectionHeader("自定义 AI 接口（可选）")
+        let endpoint = NSTextField(string: config.gatewayEndpoint)
+        endpoint.placeholderString = "https://api.openai.com/v1/chat/completions"
+        let model = NSTextField(string: custom.isEmpty ? "" : config.gatewayModel)
+        model.placeholderString = "例如 gpt-4o-mini、deepseek-chat"
+        let key = NSSecureTextField(string: "")
+        key.placeholderString = custom.isEmpty || GatewayKey.read(for: custom) == nil ? "API Key，保存在钥匙串里" : "已保存，留空不修改"
+        for field in [endpoint, model, key] { field.widthAnchor.constraint(equalToConstant: 265).isActive = true }
+        let save = ClosureButton(title: "保存") { [weak self, weak endpoint, weak model, weak key] in
+            guard let endpoint, let model, let key, (endpoint.currentEditor() as? NSTextView)?.hasMarkedText() != true,
+                  (model.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+            let url = endpoint.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !url.isEmpty, !key.stringValue.isEmpty { GatewayKey.save(key.stringValue, for: url) }
+            self?.mutate { $0.gatewayEndpoint = url; $0.gatewayModel = model.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+        let clear = ClosureButton(title: "不用了") { [weak self] in
+            if !custom.isEmpty { GatewayKey.save("", for: custom) }
+            self?.mutate { $0.gatewayEndpoint = ""; $0.gatewayModel = "" }
+        }
+        clear.isEnabled = !custom.isEmpty
+        let buttons = NSStackView(views: [clear, save]); buttons.spacing = 8
+        addCard([makeControlRow(title: "接口地址", subtitle: "没有 Magpie 时用。兼容 OpenAI Chat Completions 的服务都可以。", control: endpoint),
+                 makeControlRow(title: "模型", subtitle: nil, control: model),
+                 makeControlRow(title: "API Key", subtitle: "只存在这台 Mac 的钥匙串里，不写进配置文件。", control: key),
+                 makeControlRow(title: "", subtitle: "填了就优先用它；点「不用了」回到 Magpie 或系统翻译。只会发送你选中或识别出的文字。", control: buttons)])
+    }
+
+    private func recheckMagpie() {
+        magpieChecking = true
+        Task { [weak self] in
+            let models = await MagpieGateway.models()
+            guard let self else { return }
+            self.magpieModels = models ?? []; self.magpieChecking = false
+            if self.selectedPage == .modCapture { self.refreshUI() }
+        }
+    }
+
+    @objc private func pickMagpieModel(_ sender: NSPopUpButton) {
+        guard let title = sender.titleOfSelectedItem else { return }
+        mutate { $0.gatewayModel = title }
     }
 
     private func buildPlannedModulePage(badge: String, heading: String, summary: String, highlights: [(String, String)]) {
@@ -862,42 +1130,30 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     private func makeHotkeyRow(title: String, config: Configuration, command: String = "launcher.open") -> NSView {
         let current = config.bindings[command]
         let isRecording = recording && recordingCommand == command
-        let pillTitle = isRecording ? "按下组合键…" : (current == nil ? "点击录制" : formatBinding(current))
 
-        let recordBtn = NSButton(title: pillTitle, target: self, action: #selector(toggleRecordChord(_:)))
-        recordBtn.bezelStyle = .rounded
-        recordBtn.font = .systemFont(ofSize: 12.5, weight: .medium)
-        recordBtn.setAccessibilityIdentifier("hotkey-record-button")
-        recordBtn.identifier = .init(command)
-        if isRecording { activeHotkeyButton = recordBtn }
+        let pill = ShortcutPill(hotkey: current, recording: isRecording)
+        pill.identifier = .init(command)
+        pill.target = self; pill.action = #selector(toggleRecordChord(_:))
+        pill.setAccessibilityIdentifier("hotkey-record-button")
+        if isRecording { activeHotkeyButton = pill }
 
-        let popup = NSPopUpButton()
-        popup.identifier = .init(command)
-        popup.controlSize = .small
-        popup.target = self
-        popup.action = #selector(pickBindingPopup(_:))
-        popup.addItems(withTitles: ["未绑定", "录制组合键…"] + mods.map { "双击 \(names[$0]!)" })
-        switch current {
-        case let .doubleTap(m): popup.selectItem(at: 2 + mods.firstIndex(of: m)!)
-        case .chord:
-            popup.addItem(withTitle: formatBinding(current))
-            popup.selectItem(at: popup.numberOfItems - 1)
-        case nil: popup.selectItem(at: 0)
+        let more = NSButton(image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "更多快捷键选项")!, target: self, action: #selector(showShortcutMenu(_:)))
+        more.identifier = .init(command); more.bezelStyle = .rounded; more.controlSize = .small
+        more.toolTip = "推荐组合、连按修饰键、清除"
+
+        let controls = NSStackView(views: [pill, more])
+        controls.spacing = 6; controls.alignment = .centerY
+
+        let hint: String
+        if isRecording { hint = "按下想要的组合键，例如 ⌥1、⌃⌥K。按 Esc 取消。" }
+        else if let notice = notices[command] { hint = notice.text }
+        else if case let .doubleTap(m)? = current { hint = "快速连按两下 \(ShortcutKit.name(m))。" + (command == "window.wheel" ? "第二下按住可拖选布局。" : "") }
+        else { hint = "" }
+        let row = makeRowBase(title: title, subtitle: hint, trailing: controls)
+        if let label = views(in: row).first(where: { $0.stringValue == hint && !hint.isEmpty }) {
+            if isRecording { activeHotkeyHint = label }
+            if let notice = notices[command], !isRecording { label.textColor = notice.warning ? Theme.statusAmber : .secondaryLabelColor }
         }
-
-        let resetBtn = NSButton(title: "↺", target: self, action: #selector(clearHotkey(_:)))
-        resetBtn.bezelStyle = .rounded
-        resetBtn.controlSize = .small
-        resetBtn.identifier = .init(command)
-        resetBtn.toolTip = "解除绑定"
-        resetBtn.isEnabled = current != nil
-
-        let controls = NSStackView(views: [recordBtn, popup, resetBtn])
-        controls.spacing = 6
-        controls.alignment = .centerY
-
-        let hintText = isRecording ? "现在请按下组合键（需含修饰键），按 Esc 取消。" : "点击按钮直接录制组合键，或从下拉框选择双击修饰键。"
-        let row = makeRowBase(title: title, subtitle: hintText, trailing: controls)
         return row
     }
 
@@ -952,26 +1208,7 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         refreshUI()
     }
 
-    private func describe(_ key: UInt16) -> String {
-        let known: [UInt16: String] = [
-            0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V",
-            11: "B", 12: "Q", 13: "W", 14: "E", 15: "R", 16: "Y", 17: "T", 31: "O", 32: "U",
-            34: "I", 35: "P", 37: "L", 38: "J", 40: "K", 45: "N", 46: "M",
-            49: "Space", 36: "↩", 48: "Tab", 51: "⌫", 123: "←", 124: "→", 125: "↓", 126: "↑"
-        ]
-        return known[key] ?? "Key \(key)"
-    }
 
-    private func formatBinding(_ hotkey: Hotkey?) -> String {
-        switch hotkey {
-        case nil: return "未绑定"
-        case let .doubleTap(m): return "双击 \(names[m]!)"
-        case let .chord(key, m):
-            let ordered: [Modifier] = [.control, .option, .shift, .command]
-            let prefix = ordered.filter(m.contains).compactMap { symbols[$0] }.joined()
-            return "\(prefix) \(describe(key))"
-        }
-    }
 
     @objc private func changeAppearance(_ sender: NSSegmentedControl) {
         let all = AppearancePreference.allCases
@@ -983,39 +1220,116 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
 
     @objc private func toggleRecordChord(_ sender: NSButton) {
         guard let command = sender.identifier?.rawValue else { return }
-        if recording && recordingCommand == command {
-            endRecording()
-            refreshUI()
-        } else {
-            recordingCommand = command
-            recording = true
-            suspend(true)
-            refreshUI()
-        }
+        if recording && recordingCommand == command { endRecording(); refreshUI(); return }
+        startRecording(command)
     }
 
-    @objc private func clearHotkey(_ sender: NSButton) {
-        guard let command = sender.identifier?.rawValue else { return }
-        mutate { $0.bindings[command] = nil }
-    }
-
-    @objc private func pickBindingPopup(_ sender: NSPopUpButton) {
-        guard let command = sender.identifier?.rawValue else { return }
-        let index = sender.indexOfSelectedItem
+    private func startRecording(_ command: String) {
         endRecording()
-        if index == 1 {
-            recordingCommand = command
-            recording = true
-            suspend(true)
-            refreshUI()
-            return
-        }
-        guard index >= 0 && index < mods.count + 2 else { return }
-        mutate { $0.bindings[command] = index == 0 ? nil : .doubleTap(mods[index - 2]) }
+        notices[command] = nil
+        recordingCommand = command
+        recording = true
+        recordingSeen = []
+        suspend(true)
+        refreshUI()
     }
+
+    private static let commandTitles: [String: String] = {
+        var t = ["launcher.open": "打开启动器", "window.wheel": "窗口布局轮盘"]
+        for c in CaptureCommands.all { t[c.id] = c.title }
+        return t
+    }()
+
+    /// Save a shortcut picked from the menu or recorded, with a friendly note instead of an error dialog.
+    private func assign(_ hotkey: Hotkey?, to command: String, probeOtherApps: Bool) {
+        var config = read().0
+        if let hotkey, let other = config.bindings.first(where: { $0.key != command && $0.value == hotkey })?.key {
+            notices[command] = (text: "\(ShortcutKit.text(hotkey)) 已用于「\(Self.commandTitles[other] ?? other)」，换一个吧。", warning: true)
+            refreshUI(); return
+        }
+        config.bindings[command] = hotkey
+        if let hotkey, let system = ShortcutKit.systemConflict(hotkey) {
+            notices[command] = (text: "⚠︎ 与系统的「\(system)」相同，按下时可能触发系统功能。建议换一个。", warning: true)
+        } else if let hotkey, probeOtherApps, ShortcutKit.takenByOtherApp(hotkey) {
+            notices[command] = (text: "⚠︎ 这个组合可能已被其他 App 使用，如果按下没反应，请换一个。", warning: true)
+        } else {
+            notices[command] = nil
+        }
+        _ = change(config)
+        refreshUI()
+    }
+
+    @objc private func showShortcutMenu(_ sender: NSButton) {
+        guard let command = sender.identifier?.rawValue else { return }
+        endRecording()
+        let menu = shortcutMenu(for: command)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    /// Recommended combos with conflict marks, double-tap gestures, record and clear.
+    func shortcutMenu(for command: String) -> NSMenu {
+        let config = read().0, current = config.bindings[command]
+        let menu = NSMenu(); menu.autoenablesItems = false
+        func add(_ title: String, _ hotkey: Hotkey?, note: String? = nil, image: String? = nil) {
+            let item = NSMenuItem(title: title, action: #selector(pickShortcut(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ShortcutChoice(command: command, hotkey: hotkey)
+            if let note { item.toolTip = note; item.attributedTitle = Self.menuTitle(title, note: note) }
+            if let image { item.image = NSImage(systemSymbolName: image, accessibilityDescription: nil) }
+            if let hotkey, hotkey == current { item.state = .on }
+            menu.addItem(item)
+        }
+        let suggestions = ShortcutKit.suggestions(for: command).filter { if case .doubleTap = $0.hotkey { false } else { true } }
+        if !suggestions.isEmpty {
+            menu.addItem(.sectionHeader(title: "推荐组合"))
+            for s in suggestions {
+                var note = s.note
+                if let other = config.bindings.first(where: { $0.key != command && $0.value == s.hotkey })?.key {
+                    note = "已用于「\(Self.commandTitles[other] ?? other)」"
+                } else if let system = ShortcutKit.systemConflict(s.hotkey) {
+                    note = "⚠︎ 与系统「\(system)」冲突"
+                } else if s.hotkey != current, !config.bindings.values.contains(s.hotkey), ShortcutKit.takenByOtherApp(s.hotkey) {
+                    note = "⚠︎ 可能已被其他 App 使用"
+                }
+                add(ShortcutKit.text(s.hotkey), s.hotkey, note: note)
+            }
+        }
+        menu.addItem(.sectionHeader(title: "连按修饰键"))
+        for m in ShortcutKit.order {
+            add(ShortcutKit.text(.doubleTap(m)), .doubleTap(m), note: command == "window.wheel" && (m == .option || m == .control) ? "推荐" : nil)
+        }
+        menu.addItem(.separator())
+        let record = NSMenuItem(title: "录制新的组合键…", action: #selector(recordFromMenu(_:)), keyEquivalent: "")
+        record.target = self; record.representedObject = command; record.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil)
+        menu.addItem(record)
+        add("清除快捷键", nil, image: "xmark.circle")
+        menu.items.last?.isEnabled = current != nil
+        return menu
+    }
+
+    private static func menuTitle(_ title: String, note: String) -> NSAttributedString {
+        let text = NSMutableAttributedString(string: title, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+        let warning = note.hasPrefix("⚠︎") || note.hasPrefix("已用于")
+        text.append(NSAttributedString(string: "   " + note, attributes: [
+            .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: warning ? Theme.statusAmber : NSColor.secondaryLabelColor
+        ]))
+        return text
+    }
+
+    @objc private func pickShortcut(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? ShortcutChoice else { return }
+        assign(choice.hotkey, to: choice.command, probeOtherApps: false)
+    }
+
+    @objc private func recordFromMenu(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? String else { return }
+        startRecording(command)
+    }
+
+
 
     @objc private func openAX() { PermissionCenter.openAccessibility() }
-    @objc private func openInput() { PermissionCenter.openInputMonitoring() }
     @objc private func openScreenCapture() { PermissionCenter.openScreenCapture() }
     @objc private func check() { endRecording(); retry(); refreshUI() }
     @objc private func revealConfig() {
@@ -1044,11 +1358,13 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     }
 
     override func close() {
+        healthTimer?.invalidate(); healthTimer = nil
         endRecording()
         super.close()
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if recording, event.type == .flagsChanged { showRecordingModifiers(event.modifierFlags); return }
         guard recording, event.type == .keyDown else { super.sendEvent(event); return }
         if event.keyCode == 53 {
             endRecording()
@@ -1062,18 +1378,109 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         if flags.contains(.control) { m.insert(.control) }
         if flags.contains(.command) { m.insert(.command) }
         guard !m.isEmpty else {
-            activeHotkeyButton?.title = "需按修饰键…"
+            activeHotkeyHint?.stringValue = "要同时按住 ⌘、⌥、⌃、⇧ 中至少一个，再按这个键。"
             return
         }
-        var c = read().0
-        c.bindings[recordingCommand] = .chord(key: event.keyCode, modifiers: m)
-        endRecording()
-        _ = change(c)
+        let command = recordingCommand
+        // Probe other apps now, while QingShu's own shortcuts are still paused.
+        let hotkey = Hotkey.chord(key: event.keyCode, modifiers: m)
+        let taken = ShortcutKit.takenByOtherApp(hotkey)
+        recording = false
+        assign(hotkey, to: command, probeOtherApps: false)
+        if taken, notices[command] == nil {
+            notices[command] = (text: "⚠︎ 这个组合可能已被其他 App 使用，如果按下没反应，请换一个。", warning: true)
+        }
+        suspend(false)
         refreshUI()
     }
 }
 
+extension SettingsPanel {
+    /// Live feedback while recording, so a combo swallowed by another app does not look like a dead button.
+    fileprivate func showRecordingModifiers(_ flags: NSEvent.ModifierFlags) {
+        var held = Set<Modifier>()
+        if flags.contains(.control) { held.insert(.control) }
+        if flags.contains(.option) { held.insert(.option) }
+        if flags.contains(.shift) { held.insert(.shift) }
+        if flags.contains(.command) { held.insert(.command) }
+        if !held.isEmpty {
+            recordingSeen.formUnion(held)
+            (activeHotkeyButton as? ShortcutPill)?.showLive(ShortcutKit.order.filter(held.contains).map(ShortcutKit.symbol))
+            activeHotkeyHint?.stringValue = "继续按住，再按一个普通键（字母、数字、空格等）。"
+        } else if !recordingSeen.isEmpty {
+            (activeHotkeyButton as? ShortcutPill)?.showLive([])
+            activeHotkeyHint?.stringValue = "没收到后面那个键：这个组合可能已被系统或其他 App（如 Raycast、输入法切换）占用，请换一个。只想用修饰键的话，点 ⌄ 选「连按修饰键」。"
+        }
+    }
+}
+
 // MARK: - Supporting Controls
+
+/// Menu payload: which command gets which shortcut (nil clears it).
+private final class ShortcutChoice: NSObject {
+    let command: String, hotkey: Hotkey?
+    init(command: String, hotkey: Hotkey?) { self.command = command; self.hotkey = hotkey }
+}
+
+/// The shortcut shown as keycaps; click to record. Recording shows held modifiers live.
+@MainActor
+final class ShortcutPill: NSButton {
+    private let stack = NSStackView()
+    private let recordingNow: Bool
+    init(hotkey: Hotkey?, recording: Bool) {
+        recordingNow = recording
+        super.init(frame: .zero)
+        title = ""; isBordered = false; wantsLayer = true
+        stack.spacing = 3; stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor), stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor), stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            heightAnchor.constraint(equalToConstant: 28), widthAnchor.constraint(greaterThanOrEqualToConstant: 92)
+        ])
+        if recording { showLive([]) }
+        else if let hotkey {
+            if case .doubleTap = hotkey { stack.addArrangedSubview(Self.caption("连按")) }
+            for cap in ShortcutKit.keycaps(hotkey) { stack.addArrangedSubview(KeycapView(cap)) }
+            setAccessibilityLabel(ShortcutKit.text(hotkey))
+        } else {
+            stack.addArrangedSubview(Self.icon("record.circle"))
+            stack.addArrangedSubview(Self.caption("录制快捷键"))
+            setAccessibilityLabel("录制快捷键")
+        }
+        toolTip = recording ? "按 Esc 取消" : "点击重新录制"
+    }
+    required init?(coder: NSCoder) { nil }
+
+    /// While recording: held modifiers as keycaps followed by a waiting hint.
+    func showLive(_ symbols: [String]) {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for s in symbols { stack.addArrangedSubview(KeycapView(s)) }
+        stack.addArrangedSubview(Self.caption(symbols.isEmpty ? "请按下组合键…" : "＋ 再按一个键"))
+        setAccessibilityLabel(symbols.isEmpty ? "正在录制" : symbols.joined())
+    }
+
+    private static func caption(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 12, weight: .medium); label.textColor = .secondaryLabelColor
+        return label
+    }
+    private static func icon(_ name: String) -> NSImageView {
+        let view = NSImageView(image: NSImage(systemSymbolName: name, accessibilityDescription: nil)!)
+        view.contentTintColor = .secondaryLabelColor; view.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+        return view
+    }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = 7
+        layer?.backgroundColor = Theme.searchFieldFill.cgColor
+        layer?.borderWidth = recordingNow ? 1.5 : 0.75
+        layer?.borderColor = (recordingNow ? Theme.accent : Theme.keycapBorder).cgColor
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+}
 
 @MainActor
 private final class ClosureButton: NSButton {

@@ -4,8 +4,9 @@ cd "$(dirname "$0")/.."
 output="${QINGSHU_OUTPUT_DIR:-$PWD/out}"
 app="$output/轻枢.app"
 icons="$PWD/.build/brand"
-if [[ -e "$app" ]] && pgrep -x QingShu >/dev/null; then
-  printf '%s\n' '请先在菜单栏退出轻枢，再重新构建。' >&2; exit 1
+# Only the copy inside this output folder must not be running; the installed copy can keep running.
+if pgrep -f "$app/Contents/MacOS/QingShu" >/dev/null; then
+  printf '%s\n' '输出目录里的这份轻枢正在运行，请先在菜单栏退出它，再重新构建。' >&2; exit 1
 fi
 # Production builds must never silently replace a certificate identity with a cdhash-only signature.
 identity="${QINGSHU_SIGN_IDENTITY:-}"
@@ -16,10 +17,14 @@ else
   usable="$(security find-identity -v -p codesigning)"
   if [[ -z "$identity" ]]; then
     candidates="$(printf '%s\n' "$usable" | grep -E '"(Apple Development|Developer ID Application):' | grep -Eo '[A-Fa-f0-9]{40}' || true)"
+    # Fall back to this Mac's self-signed identity: stable across rebuilds, so Accessibility stays granted.
+    if [[ -z "$candidates" ]]; then
+      candidates="$(printf '%s\n' "$usable" | grep -F '"QingShu Local Signing"' | grep -Eo '[A-Fa-f0-9]{40}' || true)"
+    fi
     if [[ "$candidates" =~ ^[A-Fa-f0-9]{40}$ ]]; then identity="$candidates"; fi
   fi
   if ! [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || ! printf '%s\n' "$usable" | grep -Fq "$identity"; then
-    printf '%s\n' '未选定可用的代码签名身份。请配置 Apple Development 或 Developer ID Application 证书和配套私钥；多个身份时用 QINGSHU_SIGN_IDENTITY 指定指纹。未生成发布包。' >&2; exit 2
+    printf '%s\n' '未选定可用的代码签名身份。请配置 Apple Development、Developer ID Application 或本机自签的「QingShu Local Signing」证书和配套私钥；多个身份时用 QINGSHU_SIGN_IDENTITY 指定指纹。未生成发布包。' >&2; exit 2
   fi
 fi
 swift build -c release --product QingShu

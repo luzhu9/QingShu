@@ -1,8 +1,8 @@
 import AppKit
 import CoreKit
 
-@MainActor final class MenuBarApp: NSObject, NSApplicationDelegate {
-    private var item: NSStatusItem?
+@MainActor final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var item: NSStatusItem?, hotkeyWarning: NSMenuItem?
     private let panels = PanelManager(), hub = HotkeyHub(), registry = ModuleRegistry()
     private let store = ConfigStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu/config.json"))
     private var config = Configuration(), loadError: String?, recording = false
@@ -103,7 +103,10 @@ import CoreKit
     private func apply() {
         Theme.applyAppearance(config.appearance)
         registry.apply(config); syncHotkeys()
-        let menu = NSMenu(); menu.autoenablesItems = false
+        let menu = NSMenu(); menu.autoenablesItems = false; menu.delegate = self
+        let warning = menu.addItem(withTitle: "⚠︎ 连按修饰键的快捷键未生效，点此修复…", action: #selector(openHotkeyGuide), keyEquivalent: "")
+        warning.target = self; hotkeyWarning = warning
+        menu.addItem(.separator())
         let open = menu.addItem(withTitle: "打开启动器…", action: #selector(openLauncher), keyEquivalent: ""); open.target = self; open.isEnabled = registry.isEnabled("launcher")
         if registry.isEnabled("capture") {
             let group = menu.addItem(withTitle: "截图与 OCR", action: nil, keyEquivalent: "")
@@ -121,7 +124,29 @@ import CoreKit
         let settings = menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ","); settings.target = self
         menu.addItem(.separator()); let quit = menu.addItem(withTitle: "退出轻枢", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); quit.target = NSApp
         item?.menu = menu
+        updateHotkeyWarning()
     }
+
+    func menuWillOpen(_ menu: NSMenu) { syncHotkeys() }
+
+    private func hotkeyHealth() -> HotkeyHealth {
+        if recording { return .recording }
+        let ids = Set(registry.commands.map(\.id))
+        if ids.isDisjoint(with: config.bindings.keys) { return .noBindings }
+        // Chords need no permission; only modifier gestures depend on the Accessibility tap.
+        if hub.isRunning { return .running }
+        return PermissionCenter.accessibilityGranted ? .needsRelaunch : .needsPermission
+    }
+
+    private func updateHotkeyWarning() {
+        guard let warning = hotkeyWarning, let menu = warning.menu else { return }
+        let broken = [.needsPermission, .needsRelaunch].contains(hotkeyHealth())
+        warning.isHidden = !broken
+        if let index = menu.items.firstIndex(of: warning), index + 1 < menu.items.count { menu.items[index + 1].isHidden = !broken }
+        item?.button?.toolTip = broken ? "轻枢：连按修饰键的快捷键未生效，点开菜单查看修复步骤" : "轻枢"
+    }
+
+    @objc private func openHotkeyGuide() { showSettings(); (panels.panel("settings") as? SettingsPanel)?.selectPage(.permissions) }
 
     private func syncHotkeys() {
         guard !recording else { hub.stop(); return }
@@ -135,6 +160,7 @@ import CoreKit
                 self.invokingHold = hold == .began; defer { self.invokingHold = false }; self.registry.run(command)
             }
         }
+        updateHotkeyWarning()
     }
 
     @objc private func openLauncher() { registry.run("launcher.open") }
@@ -174,8 +200,11 @@ import CoreKit
         if let loadError { return "配置读取失败，已用临时默认值，未覆盖原文件。\n\(loadError)" }
         let enabledCommands = Set(registry.commands.map(\.id))
         if enabledCommands.isDisjoint(with: config.bindings.keys) { return "未监听键盘。菜单栏入口不需要任何权限。" }
-        if hub.isRunning { return "全局热键已启用。如果其他工具占用同一快捷键，请改键或在对方设置中解绑。" }
-        return "热键未启用。请在「\(PermissionCenter.controlTitle)」允许当前 App。返回这里会自动检测；若 macOS 提示重启，请退出并重开同一份轻枢。"
+        let titles = Dictionary(registry.commands.map { ($0.id, $0.title) }, uniquingKeysWith: { a, _ in a })
+        let taken = hub.conflictingChords.compactMap { titles[$0] }.sorted()
+        let conflict = taken.isEmpty ? "" : "\n「\(taken.joined(separator: "、"))」的组合键已被其他 App 占用，请换一个，或在那个 App 里解绑。"
+        if hub.isRunning { return "全局快捷键已启用。组合键快捷键不需要任何权限。" + conflict }
+        return "组合键快捷键已可用；「连按修饰键」手势还需要「\(PermissionCenter.controlTitle)」权限。" + conflict
     }
 
     @objc private func showSettings() {
@@ -185,6 +214,7 @@ import CoreKit
                 change: { [weak self] config in self?.persist(config) ?? false },
                 suspend: { [weak self] suspend in self?.recording = suspend; self?.syncHotkeys() },
                 retry: { [weak self] in self?.syncHotkeys() },
+                health: { [weak self] in self?.hotkeyHealth() ?? .noBindings },
                 configURL: store.url
             )
         }

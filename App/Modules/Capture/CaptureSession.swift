@@ -3,7 +3,7 @@ import ScreenCaptureKit
 
 @MainActor final class CaptureSession {
     enum Mode { case edit, copy, ocr, translate }
-    enum Output { case copy(CGImage), pin(CGImage), ocr(CGImage), translate(CGImage) }
+    enum Output { case copy(CGImage), pin(CGImage), ocr(CGImage), translate(CGImage), save(CGImage) }
     private let mode: Mode
     private let output: (Output) -> Void
     private let finished: () -> Void
@@ -44,6 +44,9 @@ import ScreenCaptureKit
                     let panel = CaptureOverlayPanel(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
                     panel.setFrame(screen.frame, display: false); panel.level = .screenSaver
                     panel.isReleasedWhenClosed = false; panel.hidesOnDeactivate = false; panel.hasShadow = false
+                    // The overlay is a frozen copy of the screen: macOS's default open/close window animation
+                    // scales it, which looks like the whole screen zooming. Show and hide it instantly.
+                    panel.animationBehavior = .none
                     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
                     let canvas = CaptureCanvas(image: image, size: screen.frame.size, boxes: boxes, mode: mode)
                     canvas.onFinish = { [weak self] result in self?.end(result) }
@@ -73,7 +76,7 @@ import ScreenCaptureKit
 
 private final class CaptureOverlayPanel: NSPanel { override var canBecomeKey: Bool { true } }
 
-@MainActor final class CaptureCanvas: NSView {
+@MainActor final class CaptureCanvas: NSView, NSTextFieldDelegate {
     var onFinish: ((CaptureSession.Output?) -> Void)?
     var onChooseScreen: (() -> Void)?
     var onError: (() -> Void)?
@@ -81,8 +84,13 @@ private final class CaptureOverlayPanel: NSPanel { override var canBecomeKey: Bo
     var selection = CGRect.zero
     var anchor: CGPoint?, hover: CGRect?, editing = false
     var source: CGImage?, preview: CGImage?, marks = [CaptureRaster.Mark]()
-    var tool = CaptureRaster.Tool.arrow
-    var bar: NSStackView?, undoButton: NSButton?
+    var tool = CaptureRaster.Tool.rectangle { didSet { refreshToolbar() } }
+    var color = CaptureRaster.palette[0] { didSet { refreshToolbar() } }
+    var bar: NSView?, undoButton: NSButton?
+    private var toolButtons = [CaptureRaster.Tool: ToolbarButton](), colorButtons = [ColorDot]()
+    /// Live text box for the text tool; committed as a mark on Return or when focus leaves.
+    private(set) var typing: NSTextField?
+    private var typingAt = CGPoint.zero
     var draft: CaptureRaster.Mark?
     init(image: CGImage, size: CGSize, boxes: [CGRect], mode: CaptureSession.Mode) {
         self.image = image; self.boxes = boxes; self.mode = mode
@@ -124,14 +132,22 @@ private final class CaptureOverlayPanel: NSPanel { override var canBecomeKey: Bo
     override func mouseDown(with event: NSEvent) {
         window?.makeKey(); window?.makeFirstResponder(self)
         let p = point(event, clippedTo: bounds)
-        if editing { if selection.contains(p) { anchor = p }; return }
+        if editing {
+            commitTyping()
+            guard selection.contains(p) else { return }
+            if tool == .text { beginTyping(at: p); return }
+            anchor = p
+            if tool == .pen { draft = CaptureRaster.Mark(tool: .pen, start: local(p), end: local(p), points: [local(p)], color: color) }
+            return
+        }
         anchor = snap(p, option: event.modifierFlags.contains(.option)); selection = .zero; needsDisplay = true
     }
     override func mouseDragged(with event: NSEvent) {
         guard let a = anchor else { return }
         if editing {
-            let end = point(event, clippedTo: selection)
-            draft = CaptureRaster.Mark(tool: tool, start: CGPoint(x: a.x - selection.minX, y: a.y - selection.minY), end: CGPoint(x: end.x - selection.minX, y: end.y - selection.minY))
+            let end = local(point(event, clippedTo: selection))
+            if tool == .pen, var pen = draft { pen.points.append(end); draft = pen }
+            else { draft = CaptureRaster.Mark(tool: tool, start: local(a), end: end, color: color) }
             refreshPreview(); return
         }
         let end = snap(point(event, clippedTo: bounds), option: event.modifierFlags.contains(.option))
@@ -140,7 +156,7 @@ private final class CaptureOverlayPanel: NSPanel { override var canBecomeKey: Bo
     override func mouseUp(with event: NSEvent) {
         guard anchor != nil else { return }; mouseDragged(with: event); anchor = nil
         if editing {
-            if let draft, hypot(draft.end.x - draft.start.x, draft.end.y - draft.start.y) >= 2 { marks.append(draft) }
+            if let draft, draft.isVisible { marks.append(draft) }
             draft = nil; refreshPreview(); return
         }
         if selection.width < 3 && selection.height < 3 { selection = boxes.first { $0.contains(point(event, clippedTo: bounds)) } ?? .zero }
@@ -157,33 +173,159 @@ private final class CaptureOverlayPanel: NSPanel { override var canBecomeKey: Bo
         preview = CaptureRaster.compose(source, size: selection.size, marks: marks + (draft.map { [$0] } ?? []))
         undoButton?.isEnabled = !marks.isEmpty; needsDisplay = true
     }
+    private func local(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - selection.minX, y: p.y - selection.minY) }
+
+    /// Icon toolbar under the selection: tools · colours · undo · pin, OCR, translate, save · cancel, done.
     func showTools() {
-        let tools = NSSegmentedControl(labels: ["箭头", "矩形", "马赛克"], trackingMode: .selectOne, target: self, action: #selector(toolChanged(_:)))
-        tools.selectedSegment = 0
-        let stack = NSStackView(views: [tools]); stack.spacing = 5
-        for (i, title) in ["撤销", "复制图片", "贴图", "OCR 复制", "翻译", "取消"].enumerated() {
-            let button = NSButton(title: title, target: self, action: #selector(clicked(_:))); button.tag = i
-            if i == 0 { undoButton = button; button.isEnabled = false }; stack.addArrangedSubview(button)
+        func group(_ views: [NSView]) -> NSStackView { let g = NSStackView(views: views); g.spacing = 2; return g }
+        func divider() -> NSView {
+            let v = NSBox(); v.boxType = .separator
+            v.translatesAutoresizingMaskIntoConstraints = false; v.heightAnchor.constraint(equalToConstant: 18).isActive = true
+            return v
         }
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8); stack.wantsLayer = true
-        stack.appearance = NSAppearance(named: .darkAqua); stack.layer?.backgroundColor = NSColor(white: 0.14, alpha: 0.97).cgColor; stack.layer?.cornerRadius = 8
-        addSubview(stack); let size = stack.fittingSize
+        let toolTips: [CaptureRaster.Tool: (CaptureIcon, String)] = [
+            .rectangle: (.rectangle, "矩形"), .ellipse: (.ellipse, "椭圆"), .arrow: (.arrow, "箭头"),
+            .pen: (.pen, "画笔"), .text: (.text, "文字"), .mosaic: (.mosaic, "马赛克")
+        ]
+        let tools = group(CaptureRaster.Tool.allCases.map { t in
+            let b = ToolbarButton(icon: toolTips[t]!.0, tip: toolTips[t]!.1) { [weak self] in self?.tool = t }
+            toolButtons[t] = b; return b
+        })
+        colorButtons = CaptureRaster.palette.map { c in ColorDot(color: c) { [weak self] in self?.color = c } }
+        let colors = group(colorButtons); colors.spacing = 6
+        let undo = ToolbarButton(icon: .undo, tip: "撤销  ⌘Z") { [weak self] in self?.undo() }
+        undo.isEnabled = false; undoButton = undo
+        let pin = ToolbarButton(icon: .pin, tip: "贴到屏幕上") { [weak self] in self?.finish { .pin($0) } }
+        let ocr = ToolbarButton(icon: .ocr, tip: "识别文字并复制") { [weak self] in self?.finish { .ocr($0) } }
+        let translate = ToolbarButton(icon: .translate, tip: "翻译") { [weak self] in self?.finish { .translate($0) } }
+        let save = ToolbarButton(icon: .save, tip: "保存到截图文件夹  ⌘S") { [weak self] in self?.finish { .save($0) } }
+        let cancel = ToolbarButton(icon: .cancel, tip: "取消  Esc") { [weak self] in self?.onFinish?(nil) }
+        let done = ToolbarButton(icon: .done, tip: "复制到剪贴板  ↩", accent: true) { [weak self] in self?.finish { .copy($0) } }
+
+        let stack = NSStackView(views: [tools, divider(), colors, divider(), group([undo]), divider(),
+                                        group([pin, ocr, translate, save]), divider(), group([cancel, done])])
+        stack.spacing = 8; stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 6)
+        let panel = NSVisualEffectView()
+        panel.material = .hudWindow; panel.state = .active; panel.blendingMode = .withinWindow
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.wantsLayer = true; panel.layer?.cornerRadius = 10; panel.layer?.masksToBounds = true
+        panel.layer?.borderWidth = 0.5; panel.layer?.borderColor = NSColor(white: 1, alpha: 0.14).cgColor
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(stack)
+        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor), stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+                                     stack.topAnchor.constraint(equalTo: panel.topAnchor), stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor)])
+        addSubview(panel); let size = stack.fittingSize
         let x = max(0, min(bounds.width - size.width, selection.maxX - size.width))
-        let below = selection.minY - size.height - 5
-        let y = below >= 0 ? below : min(bounds.height - size.height, selection.maxY + 5)
-        stack.frame = CGRect(origin: CGPoint(x: x, y: y), size: size); bar = stack
+        let below = selection.minY - size.height - 6
+        let y = below >= 0 ? below : min(bounds.height - size.height, selection.maxY + 6)
+        panel.frame = CGRect(origin: CGPoint(x: x, y: y), size: size); bar = panel
+        refreshToolbar()
     }
-    @objc func toolChanged(_ sender: NSSegmentedControl) { tool = CaptureRaster.Tool(rawValue: sender.selectedSegment) ?? .arrow }
-    @objc func clicked(_ sender: NSButton) {
-        if sender.tag == 0 { undo(); return }; if sender.tag == 5 { onFinish?(nil); return }
+
+    private func refreshToolbar() {
+        for (t, b) in toolButtons { b.isOn = t == tool }
+        for d in colorButtons { d.isOn = d.color == color }
+        typing?.textColor = color
+    }
+
+    private func finish(_ make: (CGImage) -> CaptureSession.Output) {
+        commitTyping()
         guard let preview else { onError?(); return }
-        switch sender.tag { case 1: onFinish?(.copy(preview)); case 2: onFinish?(.pin(preview)); case 3: onFinish?(.ocr(preview)); case 4: onFinish?(.translate(preview)); default: break }
+        onFinish?(make(preview))
     }
+
+    // MARK: Text tool
+
+    func beginTyping(at p: CGPoint) {
+        let field = NSTextField(string: "")
+        field.isBordered = false; field.drawsBackground = false; field.focusRingType = .none
+        field.font = CaptureRaster.textAttributes(color)[.font] as? NSFont; field.textColor = color
+        field.placeholderString = "输入文字"
+        field.delegate = self
+        field.frame = CGRect(x: p.x, y: p.y - 26, width: max(120, selection.maxX - p.x), height: 26)
+        addSubview(field); window?.makeFirstResponder(field)
+        typing = field; typingAt = local(p)
+    }
+
+    /// Return commits, Esc discards just this text, not the whole capture.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) { commitTyping(); return true }
+        if selector == #selector(NSResponder.cancelOperation(_:)) { discardTyping(); return true }
+        return false
+    }
+    func controlTextDidEndEditing(_ obj: Notification) { commitTyping() }
+
+    func commitTyping() {
+        guard let field = typing else { return }
+        typing = nil
+        let mark = CaptureRaster.Mark(tool: .text, start: typingAt, end: typingAt, text: field.stringValue, color: color)
+        field.removeFromSuperview(); window?.makeFirstResponder(self)
+        if mark.isVisible { marks.append(mark); refreshPreview() }
+    }
+    private func discardTyping() { typing?.removeFromSuperview(); typing = nil; window?.makeFirstResponder(self) }
+
     func undo() { if !marks.isEmpty { marks.removeLast(); refreshPreview() } }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { onFinish?(nil) }
-        else if editing && event.keyCode == 6 && event.modifierFlags.contains(.command) { undo() }
-        else { super.keyDown(with: event) }
+        let command = event.modifierFlags.contains(.command)
+        switch event.keyCode {
+        case 53: onFinish?(nil)
+        case 6 where editing && command: undo()
+        case 36 where editing, 76 where editing: finish { .copy($0) }  // Return: copy and close
+        case 8 where editing && command: finish { .copy($0) }          // ⌘C
+        case 1 where editing && command: finish { .save($0) }          // ⌘S
+        default: super.keyDown(with: event)
+        }
     }
     override func cancelOperation(_ sender: Any?) { onFinish?(nil) }
+}
+
+/// Square icon button for the capture toolbar; `isOn` marks the active tool.
+@MainActor final class ToolbarButton: NSButton {
+    private let onClick: () -> Void
+    private let accent: Bool
+    var isOn = false { didSet { needsDisplay = true } }
+    init(icon: CaptureIcon, tip: String, accent: Bool = false, onClick: @escaping () -> Void) {
+        self.onClick = onClick; self.accent = accent
+        super.init(frame: .zero)
+        image = icon.image; imagePosition = .imageOnly; isBordered = false; title = ""
+        toolTip = tip; setAccessibilityLabel(tip)
+        contentTintColor = accent ? .white : NSColor(white: 1, alpha: 0.88)
+        wantsLayer = true; target = self; action = #selector(pressed)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: 30), heightAnchor.constraint(equalToConstant: 28)])
+    }
+    required init?(coder: NSCoder) { nil }
+    @objc private func pressed() { onClick() }
+    override var isEnabled: Bool { didSet { alphaValue = isEnabled ? 1 : 0.35 } }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = 6
+        layer?.backgroundColor = accent ? NSColor.controlAccentColor.cgColor
+            : isOn ? NSColor(white: 1, alpha: 0.18).cgColor : NSColor.clear.cgColor
+    }
+}
+
+/// Colour swatch; ringed when selected.
+@MainActor final class ColorDot: NSButton {
+    let color: NSColor
+    private let onClick: () -> Void
+    var isOn = false { didSet { needsDisplay = true } }
+    init(color: NSColor, onClick: @escaping () -> Void) {
+        self.color = color; self.onClick = onClick
+        super.init(frame: .zero)
+        isBordered = false; title = ""; wantsLayer = true; target = self; action = #selector(pressed)
+        setAccessibilityLabel("颜色")
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: 16), heightAnchor.constraint(equalToConstant: 16)])
+    }
+    required init?(coder: NSCoder) { nil }
+    @objc private func pressed() { onClick() }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = color.cgColor
+        layer?.borderWidth = isOn ? 2.5 : 1
+        layer?.borderColor = (isOn ? NSColor.white : NSColor(white: 1, alpha: 0.3)).cgColor
+    }
 }

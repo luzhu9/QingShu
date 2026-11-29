@@ -204,6 +204,9 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.scrollerStyle = .overlay
+        // The last rows can scroll up clear of the floating action pill.
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: Self.footerHeight, right: 0)
 
         table.headerView = nil
         table.style = .plain
@@ -261,7 +264,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             scroll.topAnchor.constraint(equalTo: topHairline.bottomAnchor, constant: 4),
             scroll.leadingAnchor.constraint(equalTo: body.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: body.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -4),
+            scroll.bottomAnchor.constraint(equalTo: body.bottomAnchor),
 
             empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
@@ -553,6 +556,10 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
         isSelectable(row)
+    }
+
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        rowView.subviews.compactMap { $0 as? ResultCell }.forEach { $0.showKind(rowView.isSelected) }
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -864,6 +871,10 @@ private final class LauncherRowView: NSTableRowView {
         set { }
     }
 
+    override var isSelected: Bool {
+        didSet { subviews.compactMap { $0 as? ResultCell }.forEach { $0.showKind(isSelected) } }
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let rect = bounds.insetBy(dx: 8, dy: 0.5)
@@ -936,12 +947,14 @@ private final class ResultCell: NSTableCellView {
 
     required init?(coder: NSCoder) { nil }
 
+    func showKind(_ visible: Bool) { kind.isHidden = !visible || kind.stringValue.isEmpty }
+
     func set(_ entry: LauncherEntry, image: NSImage?) {
         name.stringValue = entry.title
         subtitle.stringValue = entry.subtitle ?? ""
         subtitle.isHidden = entry.subtitle == nil
         kind.stringValue = entry.kind
-        kind.isHidden = entry.kind.isEmpty
+        kind.isHidden = true // revealed on the selected row only
         toolTip = switch entry.action {
         case .app(let url), .file(let url, _, _): url.path
         case .systemSetting: "系统设置 · \(entry.title)"
@@ -956,31 +969,17 @@ private final class FooterBarView: NSView {
     var onPrimary: (() -> Void)?
     var onActions: ((NSView) -> Void)?
 
-    private let hairline = HairlineView()
-    private let mark = NSImageView()
-    private let status = NSTextField(labelWithString: "")
     private let pill = ActionPillContainer()
-    private let primaryLabel = NSTextField(labelWithString: "打开应用")
+    private let primaryLabel = NSTextField(labelWithString: "打开")
     private let primaryArea = ClickableView()
     let actionsButton = ClickableView()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
 
-        mark.image = Theme.appMarkImage()
-        mark.contentTintColor = .tertiaryLabelColor
-        mark.imageScaling = .scaleProportionallyDown
-
-        status.font = .systemFont(ofSize: 12, weight: .regular)
-        status.textColor = .secondaryLabelColor
-        status.lineBreakMode = .byTruncatingMiddle
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        primaryLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        primaryLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         primaryLabel.textColor = .labelColor
-        let enterKey = KeycapView("↩")
-        let primaryStack = NSStackView(views: [primaryLabel, enterKey])
+        let primaryStack = NSStackView(views: [primaryLabel, KeycapView("↩")])
         primaryStack.spacing = 6
         primaryStack.alignment = .centerY
         primaryStack.translatesAutoresizingMaskIntoConstraints = false
@@ -990,11 +989,9 @@ private final class FooterBarView: NSView {
         let sep = HairlineView()
 
         let actionsLabel = NSTextField(labelWithString: "操作")
-        actionsLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        actionsLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
         actionsLabel.textColor = .secondaryLabelColor
-        let cmdKey = KeycapView("⌘")
-        let kKey = KeycapView("K")
-        let actionsStack = NSStackView(views: [actionsLabel, cmdKey, kKey])
+        let actionsStack = NSStackView(views: [actionsLabel, KeycapView("⌘"), KeycapView("K")])
         actionsStack.spacing = 4
         actionsStack.alignment = .centerY
         actionsStack.translatesAutoresizingMaskIntoConstraints = false
@@ -1006,45 +1003,29 @@ private final class FooterBarView: NSView {
 
         for v in [primaryArea, sep, actionsButton] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
-            pill.addSubview(v)
+            pill.content.addSubview(v)
         }
-        for v in [hairline, mark, status, pill] as [NSView] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(v)
-        }
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pill)
 
         NSLayoutConstraint.activate([
-            hairline.topAnchor.constraint(equalTo: topAnchor),
-            hairline.leadingAnchor.constraint(equalTo: leadingAnchor),
-            hairline.trailingAnchor.constraint(equalTo: trailingAnchor),
-            hairline.heightAnchor.constraint(equalToConstant: 1),
-
-            mark.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            mark.centerYAnchor.constraint(equalTo: centerYAnchor),
-            mark.widthAnchor.constraint(equalToConstant: 15),
-            mark.heightAnchor.constraint(equalToConstant: 15),
-
-            status.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 8),
-            status.centerYAnchor.constraint(equalTo: centerYAnchor),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: pill.leadingAnchor, constant: -12),
-
             pill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            pill.centerYAnchor.constraint(equalTo: centerYAnchor),
-            pill.heightAnchor.constraint(equalToConstant: 30),
+            pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            pill.heightAnchor.constraint(equalToConstant: 32),
 
-            primaryArea.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 10),
+            primaryArea.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 14),
             primaryArea.topAnchor.constraint(equalTo: pill.topAnchor),
             primaryArea.bottomAnchor.constraint(equalTo: pill.bottomAnchor),
             primaryStack.leadingAnchor.constraint(equalTo: primaryArea.leadingAnchor),
             primaryStack.trailingAnchor.constraint(equalTo: primaryArea.trailingAnchor),
             primaryStack.centerYAnchor.constraint(equalTo: primaryArea.centerYAnchor),
 
-            sep.leadingAnchor.constraint(equalTo: primaryArea.trailingAnchor, constant: 10),
+            sep.leadingAnchor.constraint(equalTo: primaryArea.trailingAnchor, constant: 12),
             sep.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
             sep.widthAnchor.constraint(equalToConstant: 1),
             sep.heightAnchor.constraint(equalToConstant: 14),
 
-            actionsButton.leadingAnchor.constraint(equalTo: sep.trailingAnchor, constant: 10),
+            actionsButton.leadingAnchor.constraint(equalTo: sep.trailingAnchor, constant: 12),
             actionsButton.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -10),
             actionsButton.topAnchor.constraint(equalTo: pill.topAnchor),
             actionsButton.bottomAnchor.constraint(equalTo: pill.bottomAnchor),
@@ -1055,13 +1036,16 @@ private final class FooterBarView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
-        layer?.backgroundColor = Theme.footerBackground.cgColor
+
+    /// Only the pill takes clicks; the rest of the strip lets the list underneath stay clickable.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
     }
 
     func update(status text: String, primaryTitle: String, enabled: Bool) {
-        status.stringValue = text
+        // The selected row already shows what will run; keep the detail as a hover hint only.
+        pill.toolTip = text
         primaryLabel.stringValue = primaryTitle
         pill.alphaValue = enabled ? 1.0 : 0.45
     }
@@ -1069,15 +1053,33 @@ private final class FooterBarView: NSView {
 
 @MainActor
 private final class ActionPillContainer: NSView {
+    private let blur = NSVisualEffectView()
+    /// Children go here so they draw above the frosted background.
+    let content = NSView()
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        blur.material = .hudWindow
+        blur.blendingMode = .withinWindow
+        blur.state = .active
+        blur.wantsLayer = true
+        blur.layer?.cornerRadius = 16
+        blur.layer?.masksToBounds = true
+        for v in [blur, content] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+            NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo: leadingAnchor), v.trailingAnchor.constraint(equalTo: trailingAnchor),
+                                         v.topAnchor.constraint(equalTo: topAnchor), v.bottomAnchor.constraint(equalTo: bottomAnchor)])
+        }
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.28
+        layer?.shadowRadius = 10
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
     }
     required init?(coder: NSCoder) { nil }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
-        layer?.cornerRadius = 15
-        layer?.backgroundColor = Theme.pillFill.cgColor
+        layer?.cornerRadius = 16
         layer?.borderColor = Theme.pillBorder.cgColor
         layer?.borderWidth = 0.75
     }

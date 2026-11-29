@@ -144,7 +144,7 @@ autoreleasepool {
     tick(0.25); checkSearch()
 }; tick(0.2); precondition(panel == nil, "launcher retained after closing")
 
-var config = Configuration(), suspended = false
+var config = Configuration(), suspended = false, health = HotkeyHealth.noBindings
 weak var settings: SettingsPanel?
 @MainActor func checkSettings() {
     let p = settings!
@@ -155,21 +155,50 @@ weak var settings: SettingsPanel?
     p.selectPage(.modWindow)
     func labels() -> [String] { views(p.contentView!, NSTextField.self).map(\.stringValue) }
     precondition(labels().contains { $0.contains("轻点一次 Shift") } && labels().contains(PermissionCenter.controlTitle))
-    p.selectPage(.permissions)
+    func buttons() -> [String] { views(p.contentView!, NSButton.self).map(\.title) }
+    health = .needsPermission; p.selectPage(.permissions)
     precondition(labels().contains(PermissionCenter.controlTitle) && labels().contains(Bundle.main.bundleURL.path))
-    precondition(views(p.contentView!, NSButton.self).contains { $0.title == "定位当前 App" })
+    precondition(labels().contains("连按修饰键的快捷键还没生效") && labels().contains("删掉列表里所有「轻枢」"))
+    precondition(["打开系统设置", "在访达中显示", "拷贝路径", "重开轻枢"].allSatisfy(buttons().contains))
+    if let path = ProcessInfo.processInfo.environment["QINGSHU_GUIDE_PREVIEW"] { let size = p.frame.size; p.setContentSize(NSSize(width: size.width, height: 1500)); capture(p.contentView!, to: path); p.setContentSize(size) }
+    p.selectPage(.general); precondition(labels().contains("连按修饰键的快捷键还没生效"), "general page should surface the guide")
+    health = .running; p.refreshUI(); precondition(!labels().contains("连按修饰键的快捷键还没生效"))
+    p.selectPage(.permissions); precondition(labels().contains("快捷键已生效"))
+    health = .needsRelaunch; p.refreshUI(); precondition(labels().contains("已授权，还差重开一次"))
+    health = .noBindings
     config.bindings["window.wheel"] = nil; p.selectPage(.general)
-    let popup = views(p.contentView!, NSPopUpButton.self)[0]
-    popup.selectItem(at: 1); _ = popup.sendAction(popup.action, to: popup.target); precondition(suspended)
-    key(49, chars: " ", mods: [.control, .option], into: p); precondition(!suspended && config.bindings["launcher.open"] == .chord(key: 49, modifiers: [.control, .option]))
-    let popup2 = views(p.contentView!, NSPopUpButton.self)[0]
-    popup2.selectItem(at: 0); _ = popup2.sendAction(popup2.action, to: popup2.target); precondition(config.bindings.isEmpty)
+    precondition(!views(p.contentView!, ShortcutPill.self).contains { $0.identifier?.rawValue == "launcher.open" }, "general page should hold no launcher controls")
+    p.selectPage(.launcher)
+    precondition(labels().contains("启用启动器") && labels().contains("打开启动器") && labels().contains("失去焦点时自动关闭"))
+    if let path = ProcessInfo.processInfo.environment["QINGSHU_LAUNCHER_PREVIEW"] { capture(p.contentView!, to: path) }
+    func pill(_ id: String) -> ShortcutPill { views(p.contentView!, ShortcutPill.self).first { $0.identifier?.rawValue == id }! }
+    pill("launcher.open").performClick(nil); precondition(suspended)
+    // Modifier feedback: held ⌥ shows as a keycap; releasing without a key explains a likely conflict.
+    func flags(_ f: NSEvent.ModifierFlags) { p.sendEvent(NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: f, timestamp: 0, windowNumber: p.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 58)!) }
+    flags(.option); precondition(views(p.contentView!, NSImageView.self).contains { $0.accessibilityLabel() == "⌥" } && labels().contains("＋ 再按一个键"))
+    flags([]); precondition(labels().contains { $0.contains("可能已被系统或其他 App") })
+    // ⌥1 is shown as ⌥ and 1, never a raw key code.
+    key(18, chars: "1", mods: [.option], into: p)
+    precondition(!suspended && config.bindings["launcher.open"] == .chord(key: 18, modifiers: [.option]))
+    precondition(labels().contains("1") && !labels().contains { $0.hasPrefix("K1") || $0.hasPrefix("键") })
+    if let path = ProcessInfo.processInfo.environment["QINGSHU_SHORTCUT_PREVIEW"] { p.selectPage(.shortcuts); capture(p.contentView!, to: path); p.selectPage(.launcher) }
+    // Menu: suggestions, double taps, clear. Picking a combo already used elsewhere warns instead of saving.
+    config.bindings["capture.copy"] = .chord(key: 49, modifiers: [.option]); p.refreshUI()
+    let menu = p.shortcutMenu(for: "launcher.open")
+    let titles = menu.items.map(\.title)
+    precondition(titles.contains { $0.hasPrefix("⌥ 空格") } && titles.contains("连按两下 ⌥ Option") && titles.contains("清除快捷键"), "\(titles)")
+    menu.performActionForItem(at: titles.firstIndex { $0.hasPrefix("⌥ 空格") }!)
+    precondition(config.bindings["launcher.open"] == .chord(key: 18, modifiers: [.option]) && labels().contains { $0.contains("已用于「静默截图」") })
+    config.bindings["capture.copy"] = nil
+    let menu2 = p.shortcutMenu(for: "launcher.open")
+    menu2.performActionForItem(at: menu2.items.map(\.title).firstIndex(of: "清除快捷键")!)
+    precondition(config.bindings.isEmpty)
     p.close()
 }
 
 autoreleasepool {
     manager.show("settings") {
-        let p = SettingsPanel(read: { (config, "未监听键盘。菜单栏入口不需要任何权限。") }, change: { config = $0; return true }, suspend: { suspended = $0 }, retry: {}); settings = p; return p
+        let p = SettingsPanel(read: { (config, "未监听键盘。菜单栏入口不需要任何权限。") }, change: { config = $0; return true }, suspend: { suspended = $0 }, retry: {}, health: { health }); settings = p; return p
     }
     checkSettings()
 }; tick(0.2); precondition(settings == nil, "settings retained after closing")

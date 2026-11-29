@@ -14,6 +14,7 @@ import AppKit
         panel.makeKeyAndOrderFront(nil)
     }
     func close(_ id: String) { panels[id]?.close() }
+    func panel(_ id: String) -> NSPanel? { panels[id] }
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               let id = panels.first(where: { $0.value === window })?.key else { return }
