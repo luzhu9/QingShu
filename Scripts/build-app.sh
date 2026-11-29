@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output="${QINGSHU_OUTPUT_DIR:-$PWD/out}"
+app="$output/轻枢.app"
+icons="$PWD/.build/brand"
+if [[ -e "$app" ]] && pgrep -x QingShu >/dev/null; then
+  printf '%s\n' '请先在菜单栏退出轻枢，再重新构建。' >&2; exit 1
+fi
+# Production builds must never silently replace a certificate identity with a cdhash-only signature.
+identity="${QINGSHU_SIGN_IDENTITY:-}"
+if [[ "${QINGSHU_DEV_ADHOC:-0}" == 1 && -z "$identity" ]]; then
+  identity="-"
+  printf '%s\n' '本次显式使用临时签名；更新后可能需要重新授权。' >&2
+else
+  usable="$(security find-identity -v -p codesigning)"
+  if [[ -z "$identity" ]]; then
+    candidates="$(printf '%s\n' "$usable" | grep -E '"(Apple Development|Developer ID Application):' | grep -Eo '[A-Fa-f0-9]{40}' || true)"
+    if [[ "$candidates" =~ ^[A-Fa-f0-9]{40}$ ]]; then identity="$candidates"; fi
+  fi
+  if ! [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || ! printf '%s\n' "$usable" | grep -Fq "$identity"; then
+    printf '%s\n' '未选定可用的代码签名身份。请配置 Apple Development 或 Developer ID Application 证书和配套私钥；多个身份时用 QINGSHU_SIGN_IDENTITY 指定指纹。未生成发布包。' >&2; exit 2
+  fi
+fi
+swift build -c release --product QingShu
+bin="$(swift build -c release --show-bin-path)/QingShu"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
+swift Scripts/make-icons.swift "$icons"
+iconutil -c icns "$icons/QingShu.iconset" -o "$app/Contents/Resources/QingShu.icns"
+cp "$icons/MenuMark.png" "$app/Contents/Resources/MenuMark.png"
+cp Packaging/Info.plist "$app/Contents/Info.plist"
+cp "$bin" "$app/Contents/MacOS/QingShu"
+# Finder/File Provider may mark this new bundle in synced Documents folders.
+# Strip only that bundle-level metadata, not attributes on source files.
+if xattr -p com.apple.FinderInfo "$app" >/dev/null 2>&1; then
+  xattr -d com.apple.FinderInfo "$app"
+fi
+codesign --force --sign "$identity" "$app"
+if [[ "$identity" != "-" ]]; then
+  signature="$(codesign -dv --verbose=2 "$app" 2>&1)"
+  if [[ "$signature" == *Signature=adhoc* ]]; then printf '%s\n' '验签失败：发布版不得使用临时签名。' >&2; exit 3; fi
+fi
+codesign --verify --strict "$app"
+version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+# File Provider may restore FinderInfo in Documents. Ship clean bundle contents.
+ditto -c -k --keepParent --norsrc --noextattr "$app" "$output/QingShu-$version.zip"
+printf '已构建：%s\n' "$app"
