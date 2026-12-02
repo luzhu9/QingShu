@@ -1,5 +1,6 @@
 import AppKit
 import CoreKit
+import ServiceManagement
 
 @MainActor
 final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
@@ -433,6 +434,17 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         appearanceSeg.selectedSegment = AppearancePreference.allCases.firstIndex(of: config.appearance) ?? 0
         addSectionHeader("外观")
         addCard([makeControlRow(title: "主题外观", subtitle: "控制启动器、轮盘与设置窗口的明暗风格", control: appearanceSeg)])
+
+        addSectionHeader("启动")
+        addCard([makeToggleRow(title: "登录时自动打开", subtitle: loginItemHint, isOn: SMAppService.mainApp.status == .enabled) { [weak self] on in
+            do {
+                if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                // 系统要求用户确认时（显示为「需要批准」），打开登录项设置让用户点一下。
+                if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            }
+            self?.rebuildDetail()
+        }])
 
         addSectionHeader("运行状态")
         addCard([makeStatusSummaryRow(status: status)])
@@ -1072,6 +1084,14 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
             trailing.centerYAnchor.constraint(equalTo: row.centerYAnchor)
         ])
         return row
+    }
+
+    private var loginItemHint: String {
+        switch SMAppService.mainApp.status {
+        case .requiresApproval: "需要在系统设置的「登录项」里允许轻枢。"
+        case .enabled: "开机登录后轻枢会在菜单栏自动出现。"
+        default: "开机登录后自动在菜单栏启动，不需要额外权限。"
+        }
     }
 
     private func makeToggleRow(title: String, subtitle: String?, isOn: Bool, onChange: @escaping (Bool) -> Void) -> NSView {

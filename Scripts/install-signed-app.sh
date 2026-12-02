@@ -42,5 +42,7 @@ mkdir -p "$HOME/Applications"
 # 原地覆盖（不删除旧包）；包内文件固定，覆盖后下面的验签会发现任何残留。
 ditto --norsrc --noextattr "$staged" "$fixed"
 codesign --verify --strict "$fixed"
-open "$fixed"
+# 用干净的环境打开：AI 工具（如 Orca）会给自己启动的进程打上环境变量标记，
+# 对话结束时按标记结束进程。直接 open 会把标记带给轻枢，导致它跟着被关掉。
+env -i HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/open "$fixed"
 printf '已安装并打开：%s（%s）\n' "$fixed" "$new_signer"
