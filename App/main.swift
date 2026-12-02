@@ -20,10 +20,10 @@ import CoreKit
             ModuleActions(dispatch: { [weak self] _ in self?.showLauncher() }, onStop: { [weak self] in self?.panels.close("launcher") })
         }
         hub.cancelHold = { [weak self] in self?.windowLoop?.cancelGesture() }
-        registry.register(ModuleDescriptor(id: "window", title: "窗口布局", permissions: [.accessibility], commands: [.init("window.wheel", "窗口布局轮盘")], settingsCommand: "core.settings")) { [weak self] in
-            let module = WindowLoop { [weak self] in
+        registry.register(ModuleDescriptor(id: "window", title: "窗口布局", permissions: [.accessibility], commands: WindowCommands.all, settingsCommand: "core.settings")) { [weak self] in
+            let module = WindowLoop(source: { [weak self] in
                 (self?.commandSource ?? NSWorkspace.shared.frontmostApplication)?.processIdentifier ?? 0
-            }
+            }, settings: { [weak self] in self?.config ?? Configuration() })
             self?.windowLoop = module
             return ModuleActions(dispatch: { [weak self] command in module.held = self?.invokingHold == true; module.perform(command) }, onStop: { module.stop() })
         }

@@ -75,6 +75,11 @@ import CoreKit
     struct Suggestion { let hotkey: Hotkey; let note: String? }
     private static func chord(_ key: Int, _ mods: Modifier...) -> Hotkey { .chord(key: UInt16(key), modifiers: Set(mods)) }
 
+    private static func arrows(_ key: Int) -> [Suggestion] {
+        [.init(hotkey: chord(key, .control, .option), note: "与 Rectangle 相同"),
+         .init(hotkey: chord(key, .option), note: "与 Loop 相同，会占用 ⌥ 按词移动光标")]
+    }
+
     static func suggestions(for command: String) -> [Suggestion] {
         switch command {
         case "launcher.open": return [.init(hotkey: chord(kVK_Space, .option), note: "最常用"),
@@ -83,6 +88,19 @@ import CoreKit
         case "window.wheel": return [.init(hotkey: .doubleTap(.option), note: "可按住拖选"),
                                      .init(hotkey: .doubleTap(.control), note: "可按住拖选"),
                                      .init(hotkey: chord(kVK_ANSI_W, .control, .option), note: nil)]
+        case "window.left": return arrows(kVK_LeftArrow)
+        case "window.right": return arrows(kVK_RightArrow)
+        case "window.top": return arrows(kVK_UpArrow)
+        case "window.bottom": return arrows(kVK_DownArrow)
+        case "window.upperLeft": return [.init(hotkey: chord(kVK_ANSI_U, .control, .option), note: "与 Rectangle 相同")]
+        case "window.upperRight": return [.init(hotkey: chord(kVK_ANSI_I, .control, .option), note: "与 Rectangle 相同")]
+        case "window.lowerLeft": return [.init(hotkey: chord(kVK_ANSI_J, .control, .option), note: "与 Rectangle 相同")]
+        case "window.lowerRight": return [.init(hotkey: chord(kVK_ANSI_K, .control, .option), note: "与 Rectangle 相同")]
+        case "window.maximize": return [.init(hotkey: chord(kVK_Return, .control, .option), note: "与 Rectangle 相同"),
+                                        .init(hotkey: chord(kVK_Space, .option), note: "与 Loop 相同，会与启动器默认键冲突")]
+        case "window.center": return [.init(hotkey: chord(kVK_ANSI_C, .control, .option), note: "与 Rectangle 相同"),
+                                      .init(hotkey: chord(kVK_Return, .option), note: "与 Loop 相同")]
+        case "window.restore": return [.init(hotkey: chord(kVK_Delete, .control, .option), note: "与 Rectangle 相同")]
         case "capture.edit": return [.init(hotkey: chord(kVK_ANSI_A, .control, .command), note: "与微信截图相同"),
                                      .init(hotkey: chord(kVK_ANSI_A, .option, .shift), note: nil)]
         case "capture.copy": return [.init(hotkey: chord(kVK_ANSI_1, .option), note: nil),

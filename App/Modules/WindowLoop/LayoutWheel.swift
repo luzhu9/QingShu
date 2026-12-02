@@ -77,7 +77,7 @@ import CoreKit
     func updatePointer() {
         let p = NSEvent.mouseLocation; guard last != p else { return }; last = p
         let dx = p.x-anchor.x, dy = p.y-anchor.y
-        choose(!held && hypot(dx,dy) > WheelFace.radius ? nil : WindowTile.direction(dx: dx, dy: dy))
+        choose(!held && hypot(dx,dy) > WheelFace.radius ? nil : WindowTile.direction(dx: dx, dy: dy, center: WheelFace.innerRadius))
     }
     func choose(_ tile: WindowTile?) { guard face.selection != tile else { return }; let previous = face.selection; face.rotate(from: previous, to: tile); face.selection = tile
         if previous != nil && tile != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
@@ -85,7 +85,7 @@ import CoreKit
     override func sendEvent(_ event: NSEvent) {
         if !held && event.type == .leftMouseDown {
             let p = event.locationInWindow; let dx = p.x-face.bounds.midX, dy = p.y-face.bounds.midY
-            onFinish?(hypot(dx,dy) <= WheelFace.radius ? WindowTile.direction(dx: dx, dy: dy) : nil); return
+            onFinish?(hypot(dx,dy) <= WheelFace.radius ? WindowTile.direction(dx: dx, dy: dy, center: WheelFace.innerRadius) : nil); return
         }
         if event.type == .keyDown {
             switch event.keyCode {

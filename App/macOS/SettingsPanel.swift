@@ -406,20 +406,7 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         case .modFiles: buildFilesModulePage(config: config)
         case .modSystem: buildSystemModulePage(config: config)
         case .modCapture: buildCapturePage(config)
-        case .modWindow:
-            addCard([makeToggleRow(title: "启用窗口布局", subtitle: "关闭后释放轮盘并停用它的快捷键。", isOn: config.enabled["window"] != false) { [weak self] on in self?.mutate { $0.enabled["window"] = on } },
-                     makeHotkeyRow(title: "打开轮盘", config: config, command: "window.wheel")])
-            let gestureHint: String
-            switch config.bindings["window.wheel"] {
-            case let .doubleTap(mod): gestureHint = "轻点一次 \(names[mod]!)，第二次按住并移动指针。松开应用，Esc 取消。"
-            case .chord: gestureHint = "当前绑定的是组合键，按下后点击布局。若要按住选择，请在上方选择双击修饰键。"
-            case nil: gestureHint = "尚未绑定。选择双击修饰键即可用按住手势；也可直接从菜单打开轮盘。"
-            }
-            addSectionHeader("使用轮盘")
-            addCard([makeInfoRow(title: "双击修饰键", subtitle: gestureHint, trailing: "按住选择"),
-                     makeInfoRow(title: "八个方向与中心", subtitle: "上下左右分半屏，斜向分四角，中心最大化并保留菜单栏和程序坞。", trailing: "9 种布局"),
-                     makeInfoRow(title: "菜单或组合键打开", subtitle: "点击选区，或用 Tab 切换、回车应用。只操作调用前的目标窗口。", trailing: "点击选择"),
-                     makePermissionRow(title: PermissionCenter.controlTitle, subtitle: "移动窗口需要此权限，不读取窗口内容。", granted: PermissionCenter.accessibilityGranted, action: #selector(openAX))])
+        case .modWindow: buildWindowPage(config)
         case .about: buildAboutPage()
         }
     }
@@ -531,7 +518,7 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         addSectionHeader("截图与 OCR")
         addCard(CaptureCommands.all.map { makeHotkeyRow(title: $0.title, config: config, command: $0.id) })
         addSectionHeader("窗口布局")
-        addCard([makeHotkeyRow(title: "打开轮盘", config: config, command: "window.wheel")])
+        addCard(WindowCommands.all.map { makeHotkeyRow(title: $0.title, config: config, command: $0.id) })
         addSectionHeader("启动器内置快捷键")
         addCard([
             makeShortcutRefRow("执行当前选中项 / 打开文件", keys: ["↩"]),
@@ -881,6 +868,52 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         ])
     }
 
+    /// One page, top to bottom: switch → wheel → direct shortcuts → layout options → permission.
+    private func buildWindowPage(_ config: Configuration) {
+        addCard([makeToggleRow(title: "启用窗口布局", subtitle: "关闭后轮盘和下面所有窗口快捷键都停用。", isOn: config.enabled["window"] != false) { [weak self] on in self?.mutate { $0.enabled["window"] = on } }])
+
+        addSectionHeader("轮盘")
+        let gestureHint: String
+        switch config.bindings[WindowCommands.wheel] {
+        case let .doubleTap(mod): gestureHint = "轻点一次 \(names[mod]!)，第二次按住并移动指针，松开即应用，Esc 取消。"
+        case .chord: gestureHint = "按下后移动指针或用 Tab 选择，点击或回车应用，Esc 取消。"
+        case nil: gestureHint = "未设置快捷键时，可从菜单栏或启动器打开。推荐「连按两下 ⌥」，可按住拖选。"
+        }
+        addCard([makeHotkeyRow(title: "打开轮盘", config: config, command: WindowCommands.wheel),
+                 makeInfoRow(title: "怎么用", subtitle: gestureHint, trailing: ""),
+                 makeInfoRow(title: "九种布局", subtitle: "上下左右是半屏，斜向是四个角，中心是最大化。选中时会预览落点。", trailing: "")])
+
+        addSectionHeader("半屏快捷键")
+        addNoteText("不打开轮盘，直接把前台窗口移到对应位置。连按同一个键可以切换宽度（见下方「连按切换宽度」）。")
+        addCard([WindowTile.left, .right, .top, .bottom].map { makeHotkeyRow(title: $0.title, config: config, command: $0.commandID) })
+
+        addSectionHeader("四角快捷键")
+        addCard([WindowTile.upperLeft, .upperRight, .lowerLeft, .lowerRight].map { makeHotkeyRow(title: $0.title, config: config, command: $0.commandID) })
+
+        addSectionHeader("最大化、居中与恢复")
+        addCard([makeHotkeyRow(title: WindowTile.maximize.title, config: config, command: WindowTile.maximize.commandID),
+                 makeHotkeyRow(title: "窗口居中", config: config, command: WindowCommands.center),
+                 makeHotkeyRow(title: "恢复原大小", config: config, command: WindowCommands.restore)])
+        addNoteText("「窗口居中」保持当前大小。「恢复原大小」把窗口放回第一次被轻枢排列之前的位置和大小。")
+
+        addSectionHeader("布局效果")
+        let value = NSTextField(labelWithString: "\(Int(config.windowGap)) pt")
+        value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium); value.textColor = .secondaryLabelColor
+        let slider = ClosureSlider(value: config.windowGap, range: 0...20, ticks: 11) { [weak self] v in
+            value.stringValue = "\(Int(v)) pt"
+            self?.mutate { $0.windowGap = v }
+        } live: { v in value.stringValue = "\(Int(v)) pt" }
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        let gapControl = NSStackView(views: [slider, value]); gapControl.spacing = 8
+        value.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        addCard([makeControlRow(title: "窗口间距", subtitle: "窗口之间、窗口与屏幕边缘留出的空隙。0 为紧贴。", control: gapControl),
+                 makeToggleRow(title: "连按切换宽度", subtitle: "连按同一个半屏快捷键，宽度在 1/2 → 1/3 → 2/3 之间切换。", isOn: config.windowCycle) { [weak self] on in self?.mutate { $0.windowCycle = on } }])
+
+        addSectionHeader("权限")
+        addCard([makePermissionRow(title: PermissionCenter.controlTitle, subtitle: "移动和调整窗口需要这个权限，不读取窗口内容，也不需要屏幕录制。", granted: PermissionCenter.accessibilityGranted, action: #selector(openAX))])
+    }
+
     private func buildCapturePage(_ config: Configuration) {
         addCard([makeToggleRow(title: "启用截图与 OCR", subtitle: "从菜单栏或启动器调用。快捷键可单独设置。", isOn: config.enabled["capture"] != false) { [weak self] enabled in
             self?.mutate { $0.enabled["capture"] = enabled }
@@ -1007,6 +1040,13 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 12.5, weight: .semibold)
         label.textColor = .secondaryLabelColor
+        addFullWidth(label)
+    }
+
+    /// Small grey explanation under a section header or card.
+    private func addNoteText(_ text: String) {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 11.5); label.textColor = .tertiaryLabelColor
         addFullWidth(label)
     }
 
@@ -1255,8 +1295,8 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     }
 
     private static let commandTitles: [String: String] = {
-        var t = ["launcher.open": "打开启动器", "window.wheel": "窗口布局轮盘"]
-        for c in CaptureCommands.all { t[c.id] = c.title }
+        var t = ["launcher.open": "打开启动器"]
+        for c in CaptureCommands.all + WindowCommands.all { t[c.id] = c.title }
         return t
     }()
 
@@ -1613,6 +1653,23 @@ private final class SidebarItemView: NSView {
 }
 
 @MainActor
+private final class ClosureSlider: NSSlider {
+    private let onCommit: (Double) -> Void, onLive: (Double) -> Void
+    init(value: Double, range: ClosedRange<Double>, ticks: Int, commit: @escaping (Double) -> Void, live: @escaping (Double) -> Void) {
+        onCommit = commit; onLive = live
+        super.init(frame: .zero)
+        minValue = range.lowerBound; maxValue = range.upperBound; doubleValue = value
+        numberOfTickMarks = ticks; allowsTickMarkValuesOnly = true; controlSize = .small
+        isContinuous = true; target = self; action = #selector(moved)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    @objc private func moved() {
+        onLive(doubleValue)
+        // Save only when the drag ends, so the page doesn't rebuild under the pointer.
+        if NSApp.currentEvent?.type != .leftMouseDragged { onCommit(doubleValue) }
+    }
+}
+
 private final class ClosureSwitch: NSSwitch {
     private let onChange: (Bool) -> Void
     init(isOn: Bool, onChange: @escaping (Bool) -> Void) {
