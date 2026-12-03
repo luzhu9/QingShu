@@ -19,13 +19,16 @@ else
 fi
 staged="$stage/轻枢.app"
 if [[ "$src" == *.zip ]]; then ditto -x -k "$src" "$stage"; else ditto --norsrc --noextattr "$src" "$staged"; fi
-[[ -d "$staged" && "$(plutil -extract CFBundleIdentifier raw "$staged/Contents/Info.plist")" == local.qingshu.menubar ]] || { printf '不是轻枢应用。\n' >&2; exit 1; }
+[[ -d "$staged" && "$(plutil -extract CFBundleIdentifier raw "$staged/Contents/Info.plist")" == io.github.luzhu9.qingshu ]] || { printf '不是轻枢应用。\n' >&2; exit 1; }
 codesign --verify --strict "$staged"
 signer() { codesign -dvvv "$1" 2>&1 | sed -n 's/^Authority=//p' | head -1; }
 new_signer="$(signer "$staged")"
 [[ -n "$new_signer" ]] || { printf '这是临时签名（测试版）的构建，每次更新都要重新授权，未安装。\n' >&2; exit 2; }
 
 if [[ -d "$fixed" ]]; then
+  if [[ "$(plutil -extract CFBundleIdentifier raw "$fixed/Contents/Info.plist" 2>/dev/null)" != io.github.luzhu9.qingshu ]]; then
+    printf '%s\n' '注意：轻枢的应用标识已更新，安装后需要在「辅助功能」里重新授权一次；「登录时自动打开」也需要在设置里重新打开。' >&2
+  fi
   old_signer="$(signer "$fixed" || true)"
   if [[ "$old_signer" != "$new_signer" ]]; then
     printf '注意：签名身份从「%s」变成了「%s」，安装后需要在「辅助功能」里重新授权一次。\n' "${old_signer:-临时签名}" "$new_signer" >&2
