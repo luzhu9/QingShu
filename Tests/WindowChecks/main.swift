@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
         let c = CGPoint(x: w.face.bounds.midX, y: w.face.bounds.midY)
         for tile in WindowTile.allCases {
             let angle = CGFloat(tile.rawValue) * .pi / 4
-            let r: CGFloat = tile == .maximize ? 0 : 70
+            let r: CGFloat = tile == .maximize ? 0 : (WheelFace.radius + WheelFace.innerRadius) / 2
             let point = CGPoint(x: c.x + cos(angle)*r, y: c.y + sin(angle)*r)
             let mouse = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
             w.sendEvent(mouse); precondition(applied.last! == tile)

@@ -54,15 +54,19 @@ enum CaptureText {
         return request
     }
 
-    static func request(_ text: String, explain: Bool, endpoint: String, model: String) async throws -> String {
-        let request = try makeRequest(text: text, explain: explain, endpoint: endpoint, model: model, token: ProcessInfo.processInfo.environment["QINGSHU_GATEWAY_TOKEN"])
+    static func request(_ text: String, explain: Bool, endpoint: String, model: String, token: String?) async throws -> String {
+        let request = try makeRequest(text: text, explain: explain, endpoint: endpoint, model: model,
+                                      token: token ?? ProcessInfo.processInfo.environment["QINGSHU_GATEWAY_TOKEN"])
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false; config.urlCredentialStorage = nil
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw CaptureIssue("网关响应无效。") }
-        guard (200..<300).contains(http.statusCode) else { throw CaptureIssue("网关返回 HTTP \(http.statusCode)，请检查地址、模型和认证配置。") }
+        guard (200..<300).contains(http.statusCode) else {
+            throw CaptureIssue(http.statusCode == 401 || http.statusCode == 403 ? "接口拒绝了请求（HTTP \(http.statusCode)），请检查 API Key。"
+                               : "接口返回 HTTP \(http.statusCode)，请检查地址和模型名，或在设置里换一个模型。")
+        }
         struct Response: Decodable {
             struct Choice: Decodable { struct Message: Decodable { let content: String }; let message: Message }; let choices: [Choice]
         }

@@ -3,8 +3,10 @@ import CoreKit
 
 @MainActor final class WheelFace: NSView {
     var selection: WindowTile? { didSet { if selection != oldValue { needsDisplay = true } } }
-    static let radius: CGFloat = 72
-    static let panelRadius: CGFloat = 97
+    // Compact ring: about 85pt across with a 48pt hole.
+    static let radius: CGFloat = 43
+    static let innerRadius: CGFloat = 24
+    static let panelRadius: CGFloat = 56 // ring plus room for the window shadow
     private var fromAngle = 0.0, toAngle = 0.0, started = -1000.0
     func angle(at t: Double) -> Double {
         let progress = min(1, max(0, (t-started)/0.095))
@@ -23,30 +25,26 @@ import CoreKit
     required init?(coder: NSCoder) { nil }
     override func draw(_ dirtyRect: NSRect) {
         let c = CGPoint(x: bounds.midX, y: bounds.midY)
-        let outer = Self.radius, inner: CGFloat = 42
+        let outer = Self.radius, inner = Self.innerRadius
         func circle(_ radius: CGFloat) -> NSBezierPath {
             NSBezierPath(ovalIn: CGRect(x: c.x-radius, y: c.y-radius, width: 2*radius, height: 2*radius))
         }
         let ring = circle(outer); ring.append(circle(inner)); ring.windingRule = .evenOdd
         NSColor(white: 0.155, alpha: 0.98).setFill(); ring.fill()
-        NSColor(white: 1, alpha: 0.09).setStroke(); ring.lineWidth = 1; ring.stroke()
-        let blue = NSColor(srgbRed: 0.035, green: 0.39, blue: 0.79, alpha: 1)
+        NSColor(white: 0, alpha: 0.35).setStroke(); ring.lineWidth = 1; ring.stroke()
+        // One accent gradient for every selected state, lighter on top like a lit surface.
+        let accent = NSGradient(starting: NSColor(srgbRed: 0.12, green: 0.53, blue: 1.0, alpha: 1),
+                                ending: NSColor(srgbRed: 0.02, green: 0.37, blue: 0.86, alpha: 1))!
         if let selection {
             if selection == .maximize {
-                blue.withAlphaComponent(0.22).setFill(); circle(inner).fill()
-                blue.setStroke(); let focus = circle(inner); focus.lineWidth = 2; focus.stroke()
+                // Center = whole window: fill the entire ring.
+                accent.draw(in: ring, angle: -90)
             } else {
                 let deg = angle(at: ProcessInfo.processInfo.systemUptime)
                 let sector = NSBezierPath(); sector.appendArc(withCenter: c, radius: outer, startAngle: deg-22.5, endAngle: deg+22.5); sector.appendArc(withCenter: c, radius: inner, startAngle: deg+22.5, endAngle: deg-22.5, clockwise: true); sector.close()
-                blue.setFill(); sector.fill()
+                accent.draw(in: sector, angle: -90)
             }
         }
-        let label = (selection?.title ?? "选择布局") as NSString
-        let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.white]
-        let size = label.size(withAttributes: style), y = c.y - outer - 22
-        let badge = NSRect(x: c.x-size.width/2-7, y: y, width: size.width+14, height: 18)
-        NSColor(white: 0.12, alpha: 0.93).setFill(); NSBezierPath(roundedRect: badge, xRadius: 7, yRadius: 7).fill()
-        label.draw(at: CGPoint(x: c.x-size.width/2, y: badge.midY-size.height/2), withAttributes: style)
     }
 }
 
@@ -79,7 +77,7 @@ import CoreKit
     func updatePointer() {
         let p = NSEvent.mouseLocation; guard last != p else { return }; last = p
         let dx = p.x-anchor.x, dy = p.y-anchor.y
-        choose(!held && hypot(dx,dy) > WheelFace.radius ? nil : WindowTile.direction(dx: dx, dy: dy))
+        choose(!held && hypot(dx,dy) > WheelFace.radius ? nil : WindowTile.direction(dx: dx, dy: dy, center: WheelFace.innerRadius))
     }
     func choose(_ tile: WindowTile?) { guard face.selection != tile else { return }; let previous = face.selection; face.rotate(from: previous, to: tile); face.selection = tile
         if previous != nil && tile != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
@@ -87,7 +85,7 @@ import CoreKit
     override func sendEvent(_ event: NSEvent) {
         if !held && event.type == .leftMouseDown {
             let p = event.locationInWindow; let dx = p.x-face.bounds.midX, dy = p.y-face.bounds.midY
-            onFinish?(hypot(dx,dy) <= WheelFace.radius ? WindowTile.direction(dx: dx, dy: dy) : nil); return
+            onFinish?(hypot(dx,dy) <= WheelFace.radius ? WindowTile.direction(dx: dx, dy: dy, center: WheelFace.innerRadius) : nil); return
         }
         if event.type == .keyDown {
             switch event.keyCode {

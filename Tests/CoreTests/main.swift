@@ -30,7 +30,7 @@ func checkConfig() throws {
     let legacy = Data("{\"version\":1,\"enabled\":{},\"bindings\":{}}".utf8)
     try legacy.write(to: store.url)
     let migrated = try store.load()
-    precondition(migrated.launcherMode == .compact && migrated.appearance == .system && migrated.includeSystemSettings && migrated.fileSearchFolders.isEmpty && !migrated.fileSearchShowHidden)
+    precondition(migrated.launcherMode == .compact && migrated.appearance == .system && migrated.includeSystemSettings && migrated.fileSearchFolders.isEmpty && !migrated.fileSearchShowHidden && migrated.windowGap == 0 && migrated.windowCycle)
     try store.save(c)
     c.bindings["b"] = .doubleTap(.option)
     do { try store.save(c); fatalError("duplicate accepted") } catch ConfigError.duplicate { }

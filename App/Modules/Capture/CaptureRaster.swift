@@ -2,12 +2,34 @@ import AppKit
 
 /// Selection and marks use AppKit points with the origin at the bottom left.
 enum CaptureRaster {
-    enum Tool: Int { case arrow, rectangle, mosaic }
+    enum Tool: Int, CaseIterable { case rectangle, ellipse, arrow, pen, text, mosaic }
+    /// Annotation colours offered in the toolbar: red, yellow, blue, white.
+    static let palette: [NSColor] = [
+        NSColor(srgbRed: 1, green: 0.22, blue: 0.13, alpha: 1), NSColor(srgbRed: 1, green: 0.8, blue: 0.1, alpha: 1),
+        NSColor(srgbRed: 0.1, green: 0.5, blue: 1, alpha: 1), .white
+    ]
+    static let textSize: CGFloat = 18
     struct Mark {
         let tool: Tool
         let start: CGPoint
         let end: CGPoint
+        var points: [CGPoint] = []          // freehand pen
+        var text = ""                        // text tool, drawn with its top-left at `start`
+        var color: NSColor = palette[0]
         var rect: CGRect { CGRect(x: start.x, y: start.y, width: end.x - start.x, height: end.y - start.y).standardized }
+        var isVisible: Bool {
+            switch tool {
+            case .text: return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .pen: return points.count >= 2
+            default: return hypot(end.x - start.x, end.y - start.y) >= 2
+            }
+        }
+    }
+
+    static func textAttributes(_ color: NSColor) -> [NSAttributedString.Key: Any] {
+        let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.35); shadow.shadowBlurRadius = 2
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        return [.font: NSFont.systemFont(ofSize: textSize, weight: .semibold), .foregroundColor: color, .shadow: shadow]
     }
 
     static func crop(_ image: CGImage, rect: CGRect, in size: CGSize) -> CGImage? {
@@ -30,10 +52,21 @@ enum CaptureRaster {
         ctx.scaleBy(x: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)
         ctx.draw(image, in: CGRect(origin: .zero, size: size))
         ctx.setLineWidth(3); ctx.setLineCap(.round); ctx.setLineJoin(.round)
-        ctx.setStrokeColor(red: 1, green: 0.22, blue: 0.13, alpha: 1)
         for mark in marks {
+            ctx.setStrokeColor(mark.color.usingColorSpace(.sRGB)?.cgColor ?? mark.color.cgColor)
             switch mark.tool {
             case .rectangle: ctx.stroke(mark.rect)
+            case .ellipse: ctx.strokeEllipse(in: mark.rect)
+            case .pen:
+                guard let first = mark.points.first else { continue }
+                ctx.move(to: first); mark.points.dropFirst().forEach { ctx.addLine(to: $0) }; ctx.strokePath()
+            case .text:
+                let text = NSAttributedString(string: mark.text, attributes: textAttributes(mark.color))
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+                let height = text.boundingRect(with: CGSize(width: 10_000, height: 10_000), options: [.usesLineFragmentOrigin]).height
+                text.draw(at: CGPoint(x: mark.start.x, y: mark.start.y - height))
+                NSGraphicsContext.restoreGraphicsState()
             case .arrow:
                 let angle = atan2(mark.end.y - mark.start.y, mark.end.x - mark.start.x)
                 let length = min(14, hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) * 0.45)

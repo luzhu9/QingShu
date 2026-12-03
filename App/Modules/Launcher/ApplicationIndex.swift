@@ -132,7 +132,11 @@ enum ApplicationIndex {
         case "capture.edit", "capture.copy": return ("截图", ["Screenshot", "Capture"], .teal("camera.viewfinder"))
         case "capture.ocr", "capture.clipboardOCR": return ("本地文字识别", ["OCR", "识字"], .blue("text.viewfinder"))
         case "capture.translate", "capture.selection", "capture.explain": return ("文本模型网关", ["Translate", "翻译", "解释"], .indigo("text.bubble"))
-        case "window.wheel": return ("前台窗口分屏", ["Loop", "Window Layout", "分屏", "最大化"], .indigo("macwindow.on.rectangle"))
+        case "window.wheel": return ("前台窗口分屏", ["Loop", "Window Layout", "分屏", "轮盘"], .indigo("macwindow.on.rectangle"))
+        case "window.maximize": return ("窗口布局", ["Maximize", "全屏", "放大"], .indigo("macwindow"))
+        case "window.center": return ("窗口布局", ["Center", "居中"], .indigo("macwindow"))
+        case "window.restore": return ("窗口布局", ["Restore", "还原", "撤销布局"], .indigo("arrow.uturn.backward"))
+        case let id where id.hasPrefix("window."): return ("窗口布局", ["Window", "分屏", "Snap"], .indigo("rectangle.split.2x1"))
         case "core.settings":
             return ("轻枢", ["Settings", "Preferences", "偏好设置", "设置"], .teal("gearshape.fill"))
         case "core.reveal":

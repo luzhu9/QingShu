@@ -38,10 +38,35 @@ import CoreKit
         }
         drag(10, 10, 350, 135); precondition(canvas.editing && canvas.bar != nil)
         let original = png(canvas.preview!)
-        for tool in [CaptureRaster.Tool.arrow, .rectangle, .mosaic] {
-            canvas.tool = tool; drag(30, 45, 165, 98); precondition(canvas.marks.count == 1 && png(canvas.preview!) != original)
+        for tool in [CaptureRaster.Tool.rectangle, .ellipse, .arrow, .pen, .mosaic] {
+            canvas.tool = tool; drag(30, 45, 165, 98); precondition(canvas.marks.count == 1 && png(canvas.preview!) != original, "\(tool)")
             canvas.undo(); precondition(png(canvas.preview!) == original)
         }
+        // Colour applies to new marks.
+        canvas.color = CaptureRaster.palette[2]; canvas.tool = .rectangle; drag(30, 45, 165, 98)
+        precondition(canvas.marks.last?.color == CaptureRaster.palette[2]); canvas.undo()
+        // Text: click places a box, Return/commit turns it into a mark; empty text adds nothing.
+        canvas.tool = .text; canvas.beginTyping(at: CGPoint(x: 60, y: 110)); precondition(canvas.typing != nil)
+        canvas.commitTyping(); precondition(canvas.marks.isEmpty)
+        canvas.beginTyping(at: CGPoint(x: 60, y: 110)); canvas.typing!.stringValue = "标注 Note"; canvas.commitTyping()
+        precondition(canvas.marks.count == 1 && canvas.marks[0].text == "标注 Note" && png(canvas.preview!) != original)
+        canvas.undo(); precondition(png(canvas.preview!) == original)
+        if let path = ProcessInfo.processInfo.environment["QINGSHU_TOOLBAR_PREVIEW"] {
+            canvas.tool = .arrow; drag(40, 50, 200, 100); canvas.tool = .text
+            canvas.beginTyping(at: CGPoint(x: 210, y: 120)); canvas.typing!.stringValue = "这里"; canvas.commitTyping()
+            let big = NSView(frame: CGRect(x: 0, y: 0, width: 700, height: 200)); big.wantsLayer = true
+            big.layer?.backgroundColor = NSColor(white: 0.25, alpha: 1).cgColor
+            let bar = canvas.bar!; bar.removeFromSuperview(); bar.frame.origin = CGPoint(x: 10, y: 10); big.addSubview(bar)
+            let shot = NSImageView(frame: CGRect(x: 10, y: 50, width: 400, height: 140)); shot.image = NSImage(cgImage: canvas.preview!, size: .zero); big.addSubview(shot)
+            let rep = big.bitmapImageRepForCachingDisplay(in: big.bounds)!; big.cacheDisplay(in: big.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
+            canvas.addSubview(bar); canvas.undo(); canvas.undo()
+        }
+        // Pin: borderless, no title bar; Esc closes it.
+        let pin = PinPanel(image: crop, on: NSScreen.main)
+        precondition(!pin.styleMask.contains(.titled) && pin.canBecomeKey)
+        pin.show(); precondition(pin.isVisible)
+        pin.cancelOperation(nil); precondition(!pin.isVisible)
         var cancelled = false
         canvas.onFinish = { result in if result == nil { cancelled = true } }
         canvas.cancelOperation(nil); precondition(cancelled && board.changeCount == change)

@@ -24,12 +24,16 @@ public struct Configuration: Codable, Equatable {
     public var gatewayModel = ""
     public var fileSearchFolders: [String] = []
     public var fileSearchShowHidden: Bool = false
+    /// Points between tiled windows and screen edges (0–20).
+    public var windowGap: Double = 0
+    /// Repeating a half-screen shortcut steps 1/2 → 1/3 → 2/3.
+    public var windowCycle: Bool = true
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case gatewayEndpoint, gatewayModel
-        case version, enabled, bindings, launcherMode, appearance, dismissOnBlur, includeSystemSettings, includeSystemCommands, fileSearchFolders, fileSearchShowHidden
+        case version, enabled, bindings, launcherMode, appearance, dismissOnBlur, includeSystemSettings, includeSystemCommands, fileSearchFolders, fileSearchShowHidden, windowGap, windowCycle
     }
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +50,8 @@ public struct Configuration: Codable, Equatable {
         gatewayModel = try c.decodeIfPresent(String.self, forKey: .gatewayModel) ?? ""
         fileSearchFolders = try c.decodeIfPresent([String].self, forKey: .fileSearchFolders) ?? []
         fileSearchShowHidden = try c.decodeIfPresent(Bool.self, forKey: .fileSearchShowHidden) ?? false
+        windowGap = min(20, max(0, try c.decodeIfPresent(Double.self, forKey: .windowGap) ?? 0))
+        windowCycle = try c.decodeIfPresent(Bool.self, forKey: .windowCycle) ?? true
     }
 
     public func validate() throws {
