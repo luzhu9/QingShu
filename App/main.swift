@@ -2,9 +2,11 @@ import AppKit
 import CoreKit
 
 @MainActor final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu")
     private var item: NSStatusItem?, hotkeyWarning: NSMenuItem?
     private let panels = PanelManager(), hub = HotkeyHub(), registry = ModuleRegistry()
-    private let store = ConfigStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu/config.json"))
+    private let store = ConfigStore(url: appSupportDir.appendingPathComponent("config.json"))
+    private let usageStore = UsageStore(url: appSupportDir.appendingPathComponent("usage.json"))
     private var config = Configuration(), loadError: String?, recording = false
 
     private weak var windowLoop: WindowLoop?
@@ -98,7 +100,10 @@ import CoreKit
         if !flag { if !registry.run("launcher.open") { showSettings() } }; return true
     }
     func applicationDidBecomeActive(_ notification: Notification) { if item != nil { syncHotkeys() } }
-    func applicationWillTerminate(_ notification: Notification) { hub.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        hub.stop()
+        usageStore.flush()
+    }
 
     private func apply() {
         Theme.applyAppearance(config.appearance)
@@ -187,7 +192,7 @@ import CoreKit
                 fileSearchFolders: config.fileSearchFolders,
                 fileSearchShowHidden: config.fileSearchShowHidden
             )
-            return LauncherPanel(commands: commands, options: options) { [weak self] id in
+            return LauncherPanel(commands: commands, options: options, usageStore: usageStore) { [weak self] id in
                 guard let self else { return }
                 self.commandSource = self.launcherSource
                 defer { self.commandSource = nil }
@@ -215,7 +220,9 @@ import CoreKit
                 suspend: { [weak self] suspend in self?.recording = suspend; self?.syncHotkeys() },
                 retry: { [weak self] in self?.syncHotkeys() },
                 health: { [weak self] in self?.hotkeyHealth() ?? .noBindings },
-                configURL: store.url
+                configURL: store.url,
+                usageCount: { [weak self] in self?.usageStore.history.itemCount ?? 0 },
+                clearUsage: { [weak self] in self?.usageStore.clear() }
             )
         }
     }

@@ -144,6 +144,125 @@ autoreleasepool {
     tick(0.25); checkSearch()
 }; tick(0.2); precondition(panel == nil, "launcher retained after closing")
 
+var overlayRan: [String] = []; weak var overlayPanel: LauncherPanel?
+@MainActor func checkActionsOverlay() {
+    let p = overlayPanel!, view = p.contentView!
+    let field = views(view, NSTextField.self).first { $0.isEditable }!
+    let overlayField = views(view, NSTextField.self).last { $0.isEditable }!
+    precondition(field !== overlayField, "expected separate overlay search field")
+    p.makeFirstResponder(field)
+    let table = views(view, NSTableView.self)[0]
+    let end = Date().addingTimeInterval(8)
+
+    func typeMain(_ query: String) {
+        field.stringValue = query
+        p.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: field))
+        p.contentView?.layoutSubtreeIfNeeded()
+    }
+    func typeOverlay(_ query: String) {
+        overlayField.stringValue = query
+        overlayField.delegate?.controlTextDidChange?(.init(name: NSControl.textDidChangeNotification, object: overlayField))
+        p.contentView?.layoutSubtreeIfNeeded()
+    }
+    func mouse(_ type: NSEvent.EventType, at point: NSPoint) {
+        let event = NSEvent.mouseEvent(
+            with: type,
+            location: point,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: p.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )!
+        p.sendEvent(event)
+    }
+
+    // 1. File actions + search filtering + Esc dismisses overlay only
+    typeMain("ygjk")
+    while table.numberOfRows < 2 && Date() < end { tick(0.1) }
+    key(40, chars: "k", mods: [.command], into: p)
+    precondition(p.isActionsOverlayVisible, "Cmd-K should open actions overlay for file")
+    precondition(
+        p.visibleOverlayActionTitles == ["打开文件", "在访达中显示", "复制文件（可直接粘贴发送）", "复制文件路径", "打开所在文件夹", "打开轻枢设置"],
+        "unexpected file actions: \(p.visibleOverlayActionTitles)"
+    )
+    typeOverlay("路径")
+    precondition(p.visibleOverlayActionTitles == ["复制文件路径"], "overlay filter failed: \(p.visibleOverlayActionTitles)")
+    key(53, chars: "\u{1b}", into: p)
+    precondition(!p.isActionsOverlayVisible && p.isVisible, "Esc should close overlay without closing launcher")
+
+    // 2. App actions + second Cmd-K toggles overlay closed
+    typeMain("Finder")
+    while table.numberOfRows < 2 && Date() < end { tick(0.1) }
+    key(40, chars: "k", mods: [.command], into: p)
+    precondition(p.isActionsOverlayVisible, "Cmd-K should open actions overlay for app")
+    let appTitles = p.visibleOverlayActionTitles
+    precondition(
+        ["打开应用", "在访达中显示", "复制应用路径", "打开轻枢设置"].allSatisfy(appTitles.contains),
+        "unexpected app actions: \(appTitles)"
+    )
+    if let quitTitle = appTitles.first(where: { $0.hasPrefix("退出 ") }) {
+        let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+        let generated = p.actions(for: LauncherEntry("Finder", action: .app(finderURL)))
+        precondition(generated.contains { $0.title == quitTitle && $0.isDestructive }, "quit app action should be destructive")
+    }
+    key(40, chars: "k", mods: [.command], into: p)
+    precondition(!p.isActionsOverlayVisible && p.isVisible, "second Cmd-K should close overlay only")
+
+    // 3. Calculation actions + outside click closes overlay only
+    typeMain("1000 + 118")
+    key(40, chars: "k", mods: [.command], into: p)
+    precondition(p.isActionsOverlayVisible, "Cmd-K should open actions overlay for calculation")
+    precondition(
+        p.visibleOverlayActionTitles == ["复制结果", "复制带千分位结果（1,118）", "复制完整算式", "打开轻枢设置"],
+        "unexpected calculation actions: \(p.visibleOverlayActionTitles)"
+    )
+    let outside = NSPoint(x: 40, y: view.bounds.height - 20)
+    mouse(.leftMouseDown, at: outside)
+    mouse(.leftMouseUp, at: outside)
+    precondition(!p.isActionsOverlayVisible && p.isVisible, "outside click should close overlay only")
+
+    // 4. Marked-text IME safety + navigation + Return executes selected action
+    typeMain("测试轻枢设置")
+    precondition(table.numberOfRows == 2)
+    key(40, chars: "k", mods: [.command], into: p)
+    precondition(p.isActionsOverlayVisible)
+    precondition(p.visibleOverlayActionTitles == ["执行命令", "打开轻枢设置"])
+    let overlayEditor = overlayField.currentEditor() as! NSTextView
+    overlayEditor.setMarkedText("执行", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 0, length: overlayEditor.string.utf16.count))
+    precondition(overlayEditor.hasMarkedText())
+    key(36, chars: "\r", into: p)
+    precondition(overlayRan.isEmpty && p.isActionsOverlayVisible && p.isVisible, "marked-text Return must not execute overlay action")
+    overlayEditor.unmarkText()
+
+    key(125, chars: "", into: p) // Down across "轻枢设置" header to "打开轻枢设置"
+    key(126, chars: "", into: p) // Up back to "执行命令"
+    key(36, chars: "\r", into: p)
+    precondition(overlayRan == ["verify"] && !p.isActionsOverlayVisible && !p.isVisible, "Return should execute selected overlay action")
+}
+
+autoreleasepool {
+    manager.show("overlay-test") {
+        let cmds = [
+            ("verify", "测试轻枢设置"),
+            ("core.settings", "11.12 快速核对命令")
+        ]
+        let opts = LauncherPanel.Options(
+            mode: .compact,
+            dismissOnBlur: false,
+            includeSystemSettings: true,
+            includeSystemCommands: true,
+            includeFiles: true,
+            fileSearchFolders: [fixtureRoot.path],
+            fileSearchShowHidden: false
+        )
+        let p = LauncherPanel(commands: cmds, options: opts) { overlayRan.append($0) }; overlayPanel = p; return p
+    }
+    tick(0.25); checkActionsOverlay()
+}; tick(0.2); precondition(overlayPanel == nil, "launcher retained after closing overlay")
+
 var config = Configuration(), suspended = false, health = HotkeyHealth.noBindings
 weak var settings: SettingsPanel?
 @MainActor func checkSettings() {
@@ -203,4 +322,4 @@ autoreleasepool {
     checkSettings()
 }; tick(0.2); precondition(settings == nil, "settings retained after closing")
 
-print("PASS: unified launcher + Files section, pinyin xlsx match, lock-file filter, marked-text Return, settings & panel release")
+print("PASS: unified launcher + Files section, pinyin xlsx match, lock-file filter, marked-text Return, actions overlay, settings & panel release")

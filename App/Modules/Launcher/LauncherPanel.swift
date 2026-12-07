@@ -1,5 +1,41 @@
 import AppKit
 import CoreKit
+import QuartzCore
+
+struct LauncherAction {
+    enum Section: String, Equatable, Sendable {
+        case item = "当前项操作"
+        case settings = "轻枢设置"
+    }
+
+    let title: String
+    let symbol: String
+    let shortcut: String?
+    let section: Section
+    let isDestructive: Bool
+    let searchKeys: [String]
+    let handler: @MainActor () -> Void
+
+    init(title: String,
+         symbol: String,
+         shortcut: String? = nil,
+         section: Section = .item,
+         isDestructive: Bool = false,
+         handler: @escaping @MainActor () -> Void) {
+        self.title = title
+        self.symbol = symbol
+        self.shortcut = shortcut
+        self.section = section
+        self.isDestructive = isDestructive
+        self.searchKeys = LauncherSearch.keys(for: [title])
+        self.handler = handler
+    }
+
+    var shortcutKeys: [String] {
+        guard let shortcut, !shortcut.isEmpty else { return [] }
+        return shortcut.map(String.init)
+    }
+}
 
 @MainActor
 final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
@@ -25,7 +61,10 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
     private let body = NSView()
     private let footer = FooterBarView()
     private let empty = NSTextField(labelWithString: "")
+    private let actionsOverlay = ActionsOverlayView()
     private lazy var bodyHeight = body.heightAnchor.constraint(equalToConstant: 0)
+    private lazy var overlayBottomConstraint = actionsOverlay.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -6)
+    private lazy var overlayHeightConstraint = actionsOverlay.heightAnchor.constraint(equalToConstant: 0)
 
     private let icons = NSCache<NSURL, NSImage>()
     private var badgeCache: [String: NSImage] = [:]
@@ -44,21 +83,27 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
     }()
 
     private let options: Options
+    private let usageStore: UsageStore?
     private let runCommand: @MainActor (String) -> Void
     private var entries: [LauncherEntry]
     private var primaryMatches: [(LauncherEntry, Int)] = []
     private var fileMatches: [LauncherEntry] = []
+    private var calculationResult: CalculationResult?
     private var displayRows: [DisplayRow] = []
     private var fileEngine: FileSearchEngine?
     private var scan: Task<Void, Never>?
     private var scanning = true
     private var launching = false
-    private var menuOpen = false
+    private var overlayReservedExtra: CGFloat = 0
+    private var overlayEntryIdentity: String?
+    private var swallowingDismissClick = false
 
     init(commands: [(id: String, title: String)],
          options: Options = Options(),
+         usageStore: UsageStore? = nil,
          runCommand: @escaping @MainActor (String) -> Void) {
         self.options = options
+        self.usageStore = usageStore
         self.runCommand = runCommand
 
         var initial: [LauncherEntry] = commands.map { cmd in
@@ -94,9 +139,13 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                 customFolders: options.fileSearchFolders,
                 showHidden: options.fileSearchShowHidden
             )
-            fileEngine = FileSearchEngine(config: cfg) { [weak self] query, files in
-                self?.didReceiveFiles(for: query, files: files)
-            }
+            fileEngine = FileSearchEngine(
+                config: cfg,
+                usageStore: usageStore,
+                onUpdate: { [weak self] query, files in
+                    self?.didReceiveFiles(for: query, files: files)
+                }
+            )
         }
 
         refresh()
@@ -114,11 +163,14 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
     }
 
     override func close() {
+        resetActionsOverlayState()
+        swallowingDismissClick = false
         scan?.cancel()
         scan = nil
         fileEngine?.stop()
         fileEngine = nil
         fileMatches.removeAll()
+        calculationResult = nil
         icons.removeAllObjects()
         badgeCache.removeAll()
         super.close()
@@ -126,7 +178,8 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
 
     override func resignKey() {
         super.resignKey()
-        if options.dismissOnBlur && isVisible && attachedSheet == nil && !menuOpen {
+        swallowingDismissClick = false
+        if options.dismissOnBlur && isVisible && attachedSheet == nil {
             close()
         }
     }
@@ -232,11 +285,20 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             guard let self else { return }
             self.execute(self.table.selectedRow)
         }
-        footer.onActions = { [weak self] anchor in
-            self?.presentActionsMenu(relativeTo: anchor)
+        footer.onActions = { [weak self] in
+            self?.toggleActionsOverlay()
         }
 
-        for v in [header, body] as [NSView] {
+        actionsOverlay.isHidden = true
+        actionsOverlay.setAccessibilityIdentifier("actions-overlay")
+        actionsOverlay.onActivate = { [weak self] action in
+            self?.runOverlayAction(action)
+        }
+        actionsOverlay.onHeightChange = { [weak self] height in
+            self?.overlayHeightConstraint.constant = height
+        }
+
+        for v in [header, body, actionsOverlay] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             glass.addSubview(v)
         }
@@ -255,6 +317,11 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             body.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
             bodyHeight,
+
+            actionsOverlay.widthAnchor.constraint(equalToConstant: 300),
+            actionsOverlay.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -10),
+            overlayBottomConstraint,
+            overlayHeightConstraint,
 
             topHairline.topAnchor.constraint(equalTo: body.topAnchor),
             topHairline.leadingAnchor.constraint(equalTo: body.leadingAnchor),
@@ -276,7 +343,12 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         ])
     }
 
-    func controlTextDidChange(_ obj: Notification) { refresh() }
+    func controlTextDidChange(_ obj: Notification) {
+        if isActionsOverlayVisible {
+            dismissActionsOverlay(restoreFocus: false)
+        }
+        refresh()
+    }
 
     private func refresh(keeping id: String? = nil, triggerFiles: Bool = true) {
         let raw = search.stringValue
@@ -288,6 +360,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         if !shouldShowBody {
             primaryMatches.removeAll()
             fileMatches.removeAll()
+            calculationResult = nil
             displayRows.removeAll()
             if triggerFiles { _ = fileEngine?.search("") }
             table.reloadData()
@@ -296,21 +369,49 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         }
 
         if q.isEmpty {
-            let commands = entries.filter {
-                if case .command = $0.action { return true }
+            calculationResult = nil
+            let now = Date()
+            let usage = usageStore?.history
+            var frequent: [(entry: LauncherEntry, weight: Double)] = []
+            var frequentIDs = Set<String>()
+            var frequentAppCount = 0
+            if let usage, !usage.isEmpty {
+                for item in entries {
+                    let w = usage.frecencyWeight(for: item.identity, now: now)
+                    guard w > 0 else { continue }
+                    frequent.append((item, w))
+                    frequentIDs.insert(item.identity)
+                    if case .app = item.action { frequentAppCount += 1 }
+                }
+                frequent.sort { a, b in
+                    if a.weight != b.weight { return a.weight > b.weight }
+                    let rankA = categoryOrder(a.entry.action), rankB = categoryOrder(b.entry.action)
+                    if rankA != rankB { return rankA < rankB }
+                    let order = a.entry.title.localizedStandardCompare(b.entry.title)
+                    return order == .orderedSame ? a.entry.identity < b.entry.identity : order == .orderedAscending
+                }
+            }
+            let unusedCommands = entries.filter {
+                if case .command = $0.action { return !frequentIDs.contains($0.identity) }
                 return false
             }
-            let apps = entries.filter {
-                if case .app = $0.action { return true }
+            let unusedApps = entries.filter {
+                if case .app = $0.action { return !frequentIDs.contains($0.identity) }
                 return false
             }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-            primaryMatches = (commands + Array(apps.prefix(24))).map { ($0, 0) }
+            let remainingAppSlots = max(0, 24 - frequentAppCount)
+            primaryMatches = (frequent.map(\.entry) + unusedCommands + Array(unusedApps.prefix(remainingAppSlots))).map { ($0, 0) }
             fileMatches.removeAll()
             if triggerFiles { _ = fileEngine?.search("") }
         } else {
+            calculationResult = Calculator.evaluate(raw)
+            let now = Date()
+            let usage = usageStore?.history
+            let scorer = (usage?.isEmpty == false) ? usage?.scorer(forNormalizedQuery: q, now: now) : nil
             primaryMatches = entries.compactMap { item -> (LauncherEntry, Int)? in
                 guard let rank = item.keys.compactMap({ LauncherSearch.score(query: q, in: $0) }).max() else { return nil }
-                return (item, rank)
+                let boost = scorer?.bonus(for: item.identity) ?? 0
+                return (item, rank + boost)
             }.sorted { a, b in
                 if a.1 != b.1 { return a.1 > b.1 }
                 let rankA = categoryOrder(a.0.action), rankB = categoryOrder(b.0.action)
@@ -342,6 +443,10 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                 rows += primaryMatches.map { .entry($0.0) }
             }
         } else {
+            if let calc = calculationResult {
+                rows.append(.header("计算结果"))
+                rows.append(.entry(LauncherEntry(calculation: calc)))
+            }
             if !primaryMatches.isEmpty {
                 // When files also match, cap weak secondary app/command hits so the Files section is immediately visible.
                 let visiblePrimary: [(LauncherEntry, Int)]
@@ -380,10 +485,15 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             ? "正在读取本机应用…"
             : (options.includeFiles ? "没有匹配项，试试应用名、文件名、拼音或后缀（如 xlsx）。" : "没有匹配项，试试应用名、拼音或英文名。")
         empty.isHidden = !displayRows.isEmpty
+
+        if isActionsOverlayVisible && selectedEntry()?.identity != overlayEntryIdentity {
+            dismissActionsOverlay(restoreFocus: false)
+        }
     }
 
     private func categoryOrder(_ action: LauncherEntry.Action) -> Int {
         switch action {
+        case .calculation: return -1
         case .app: return 0
         case .command: return 1
         case .systemSetting: return 2
@@ -396,7 +506,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         if body.isHidden {
             extra = 0
         } else if displayRows.isEmpty {
-            extra = 12 + Self.entryRowHeight + Self.footerHeight
+            extra = max(12 + Self.entryRowHeight + Self.footerHeight, overlayReservedExtra)
         } else {
             var contentHeight: CGFloat = 0
             for row in displayRows {
@@ -406,7 +516,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                 }
             }
             let scrollHeight = min(Self.maxScrollHeight, max(Self.entryRowHeight + 8, contentHeight + 4))
-            extra = 9 + scrollHeight + Self.footerHeight
+            extra = max(9 + scrollHeight + Self.footerHeight, overlayReservedExtra)
         }
         bodyHeight.constant = extra
         var f = frame
@@ -486,6 +596,8 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             status = "系统设置 · \(entry.title)"
         case .command:
             status = "\(entry.subtitle ?? "轻枢") · \(entry.title)"
+        case .calculation(let calc):
+            status = "\(calc.expression) = \(calc.formatted) · 回车复制 \(calc.copyText)"
         }
         footer.update(status: status, primaryTitle: entry.primaryActionLabel, enabled: true)
     }
@@ -493,19 +605,43 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
     // Decide BEFORE AppKit offers a key to the text system. The Return used to
     // commit a candidate can clear hasMarkedText during that same dispatch.
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, attachedSheet == nil {
+        switch event.type {
+        case .leftMouseDown:
+            swallowingDismissClick = false
+            if isActionsOverlayVisible {
+                let point = glass.convert(event.locationInWindow, from: nil)
+                if !actionsOverlay.frame.contains(point) {
+                    dismissActionsOverlay()
+                    swallowingDismissClick = true
+                    return
+                }
+            }
+        case .leftMouseUp:
+            if swallowingDismissClick {
+                swallowingDismissClick = false
+                return
+            }
+        case .rightMouseDown:
+            if isActionsOverlayVisible {
+                let point = glass.convert(event.locationInWindow, from: nil)
+                if !actionsOverlay.frame.contains(point) {
+                    dismissActionsOverlay()
+                    return
+                }
+            }
+        case .keyDown where attachedSheet == nil:
             let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            let hasMarked = (search.currentEditor() as? NSTextView)?.hasMarkedText() == true
+            let activeField = isActionsOverlayVisible ? actionsOverlay.searchField : search
+            let hasMarked = (activeField.currentEditor() as? NSTextView)?.hasMarkedText() == true
+                || (firstResponder as? NSTextView)?.hasMarkedText() == true
 
             if mods == [.command] {
                 switch event.keyCode {
                 case 40: // ⌘K
-                    presentActionsMenu(relativeTo: footer.actionsButton)
+                    toggleActionsOverlay()
                     return
                 case 43: // ⌘,
-                    let perform = runCommand
-                    close()
-                    perform("core.settings")
+                    openSettings()
                     return
                 case 36, 76: // ⌘↩ reveal in Finder
                     revealSelectedInFinder()
@@ -516,6 +652,33 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
 
             if mods == [.command, .shift], event.keyCode == 8 { // ⌘⇧C copy file to clipboard
                 copySelectedFileObject()
+                return
+            }
+
+            if isActionsOverlayVisible {
+                if mods == [.control], !hasMarked {
+                    switch event.keyCode {
+                    case 45: // ⌃N
+                        actionsOverlay.moveSelection(delta: 1); return
+                    case 35: // ⌃P
+                        actionsOverlay.moveSelection(delta: -1); return
+                    default: break
+                    }
+                }
+                if mods.isEmpty, !hasMarked {
+                    switch event.keyCode {
+                    case 36, 76: // Return / keypad Enter
+                        if !event.isARepeat, let action = actionsOverlay.selectedAction {
+                            runOverlayAction(action)
+                        }
+                        return
+                    case 125: actionsOverlay.moveSelection(delta: 1); return
+                    case 126: actionsOverlay.moveSelection(delta: -1); return
+                    case 53: dismissActionsOverlay(); return
+                    default: break
+                    }
+                }
+                super.sendEvent(event)
                 return
             }
 
@@ -540,6 +703,8 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                 default: break
                 }
             }
+        default:
+            break
         }
         super.sendEvent(event)
     }
@@ -599,7 +764,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             let icon = NSWorkspace.shared.icon(forFile: url.path)
             icons.setObject(icon, forKey: url as NSURL)
             return icon
-        case .systemSetting, .command:
+        case .systemSetting, .command, .calculation:
             let style = entry.iconStyle ?? .slate("command")
             let key = entry.identity
             if let cached = badgeCache[key] { return cached }
@@ -614,21 +779,154 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         execute(table.clickedRow)
     }
 
+    var isActionsOverlayVisible: Bool { !actionsOverlay.isHidden }
+    var visibleOverlayActionTitles: [String] { actionsOverlay.visibleActionTitles }
+
+    func actions(for entry: LauncherEntry) -> [LauncherAction] {
+        let primarySymbol = switch entry.action {
+        case .app: "arrow.up.forward.app"
+        case .file(_, let isDirectory, _): isDirectory ? "folder" : "doc.text"
+        case .systemSetting: "gearshape"
+        case .command: "play"
+        case .calculation: "doc.on.doc"
+        }
+        var items: [LauncherAction] = [
+            LauncherAction(title: entry.primaryActionLabel, symbol: primarySymbol, shortcut: "↩") { [weak self] in
+                self?.execute(entry)
+            }
+        ]
+
+        switch entry.action {
+        case .app(let url):
+            items.append(LauncherAction(title: "在访达中显示", symbol: "folder", shortcut: "⌘↩") { [weak self] in
+                self?.revealInFinder(entry)
+            })
+            items.append(LauncherAction(title: "复制应用路径", symbol: "doc.on.clipboard") { [weak self] in
+                self?.copyTextAndClose(url.path)
+            })
+            if runningApp(for: url) != nil {
+                items.append(LauncherAction(title: "退出 \(entry.title)", symbol: "xmark.circle", isDestructive: true) { [weak self] in
+                    self?.quitApp(at: url)
+                })
+            }
+        case .file(let url, let isDirectory, _):
+            items.append(LauncherAction(title: "在访达中显示", symbol: "folder", shortcut: "⌘↩") { [weak self] in
+                self?.revealInFinder(entry)
+            })
+            items.append(LauncherAction(title: "复制文件（可直接粘贴发送）", symbol: "doc.on.doc", shortcut: "⌘⇧C") { [weak self] in
+                self?.copyFileObject(entry)
+            })
+            items.append(LauncherAction(title: "复制文件路径", symbol: "doc.on.clipboard") { [weak self] in
+                self?.copyTextAndClose(url.path)
+            })
+            if !isDirectory {
+                items.append(LauncherAction(title: "打开所在文件夹", symbol: "arrow.up.right.square") { [weak self] in
+                    self?.openParentFolder(of: url)
+                })
+            }
+        case .systemSetting, .command:
+            break
+        case .calculation(let calc):
+            if calc.formatted != calc.copyText {
+                items.append(LauncherAction(title: "复制带千分位结果（\(calc.formatted)）", symbol: "number") { [weak self] in
+                    self?.copyTextAndClose(calc.formatted)
+                })
+            }
+            items.append(LauncherAction(title: "复制完整算式", symbol: "equal.square") { [weak self] in
+                self?.copyTextAndClose("\(calc.expression) = \(calc.copyText)")
+            })
+        }
+
+        items.append(LauncherAction(title: "打开轻枢设置", symbol: "gearshape", shortcut: "⌘,", section: .settings) { [weak self] in
+            self?.openSettings()
+        })
+        return items
+    }
+
+    private func toggleActionsOverlay() {
+        if isActionsOverlayVisible {
+            dismissActionsOverlay()
+        } else {
+            presentActionsOverlay()
+        }
+    }
+
+    private func presentActionsOverlay() {
+        guard let entry = selectedEntry() else { return }
+        overlayEntryIdentity = entry.identity
+        let height = actionsOverlay.configure(actions: actions(for: entry))
+        overlayHeightConstraint.constant = height
+        overlayReservedExtra = Self.footerHeight + 6 + height + 10
+        table.hoverEnabled = false
+        resizeForResults()
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        overlayBottomConstraint.constant = reduceMotion ? -6 : -2
+        actionsOverlay.alphaValue = 0
+        actionsOverlay.isHidden = false
+        glass.layoutSubtreeIfNeeded()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            actionsOverlay.animator().alphaValue = 1
+            if !reduceMotion {
+                overlayBottomConstraint.animator().constant = -6
+            }
+        }
+        makeFirstResponder(actionsOverlay.searchField)
+    }
+
+    private func resetActionsOverlayState() {
+        actionsOverlay.layer?.removeAllAnimations()
+        actionsOverlay.isHidden = true
+        actionsOverlay.alphaValue = 1
+        overlayBottomConstraint.constant = -6
+        overlayEntryIdentity = nil
+        overlayReservedExtra = 0
+        table.hoverEnabled = true
+        actionsOverlay.clear()
+    }
+
+    private func dismissActionsOverlay(restoreFocus: Bool = true) {
+        guard isActionsOverlayVisible else { return }
+        resetActionsOverlayState()
+        resizeForResults()
+        if restoreFocus {
+            makeFirstResponder(search)
+            (search.currentEditor() as? NSTextView)?.selectedRange = NSRange(location: search.stringValue.utf16.count, length: 0)
+        }
+    }
+
+    private func runOverlayAction(_ action: LauncherAction) {
+        dismissActionsOverlay(restoreFocus: false)
+        action.handler()
+    }
+
     private func revealSelectedInFinder() {
         guard let item = selectedEntry() else { return }
+        revealInFinder(item)
+    }
+
+    private func revealInFinder(_ item: LauncherEntry) {
         switch item.action {
         case .app(let url), .file(let url, _, _):
+            recordUsage(for: item)
             close()
             NSWorkspace.shared.activateFileViewerSelecting([url])
         default:
-            execute(table.selectedRow)
+            execute(item)
         }
     }
 
     private func copySelectedFileObject() {
         guard let item = selectedEntry() else { return }
+        copyFileObject(item)
+    }
+
+    private func copyFileObject(_ item: LauncherEntry) {
         switch item.action {
         case .file(let url, _, _), .app(let url):
+            recordUsage(for: item)
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects([url as NSURL])
@@ -638,116 +936,62 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         }
     }
 
-    private func presentActionsMenu(relativeTo anchor: NSView) {
-        guard let entry = selectedEntry() else { return }
-        let menu = NSMenu(title: "操作")
-
-        let primary = NSMenuItem(title: entry.primaryActionLabel, action: #selector(menuExecutePrimary), keyEquivalent: "\r")
-        primary.target = self
-        menu.addItem(primary)
-
-        switch entry.action {
-        case .app(let url):
-            let reveal = NSMenuItem(title: "在访达中显示", action: #selector(menuRevealInFinder), keyEquivalent: "\r")
-            reveal.keyEquivalentModifierMask = [.command]
-            reveal.target = self
-            menu.addItem(reveal)
-
-            let copy = NSMenuItem(title: "复制应用路径", action: #selector(menuCopyPath), keyEquivalent: "")
-            copy.target = self
-            menu.addItem(copy)
-
-            if runningApp(for: url) != nil {
-                menu.addItem(.separator())
-                let quit = NSMenuItem(title: "退出 \(entry.title)", action: #selector(menuQuitApp), keyEquivalent: "")
-                quit.target = self
-                menu.addItem(quit)
-            }
-        case .file(_, let isDirectory, _):
-            let reveal = NSMenuItem(title: "在访达中显示", action: #selector(menuRevealInFinder), keyEquivalent: "\r")
-            reveal.keyEquivalentModifierMask = [.command]
-            reveal.target = self
-            menu.addItem(reveal)
-
-            let copyFile = NSMenuItem(title: "复制文件（可直接粘贴发送）", action: #selector(menuCopyFileObject), keyEquivalent: "c")
-            copyFile.keyEquivalentModifierMask = [.command, .shift]
-            copyFile.target = self
-            menu.addItem(copyFile)
-
-            let copyPath = NSMenuItem(title: "复制文件路径", action: #selector(menuCopyPath), keyEquivalent: "")
-            copyPath.target = self
-            menu.addItem(copyPath)
-
-            if !isDirectory {
-                let openFolder = NSMenuItem(title: "打开所在文件夹", action: #selector(menuOpenParentFolder), keyEquivalent: "")
-                openFolder.target = self
-                menu.addItem(openFolder)
-            }
-        case .systemSetting, .command:
-            break
-        }
-
-        menu.addItem(.separator())
-        let settings = NSMenuItem(title: "打开轻枢设置", action: #selector(menuOpenSettings), keyEquivalent: ",")
-        settings.keyEquivalentModifierMask = [.command]
-        settings.target = self
-        menu.addItem(settings)
-
-        menuOpen = true
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 6), in: anchor)
-        menuOpen = false
-    }
-
     private func runningApp(for url: URL) -> NSRunningApplication? {
         let target = url.standardizedFileURL
         return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == target }
     }
 
-    @objc private func menuExecutePrimary() { execute(table.selectedRow) }
-    @objc private func menuRevealInFinder() { revealSelectedInFinder() }
-    @objc private func menuCopyFileObject() { copySelectedFileObject() }
-    @objc private func menuOpenParentFolder() {
-        guard let item = selectedEntry(), case .file(let url, _, _) = item.action else { return }
+    private func openParentFolder(of url: URL) {
         close()
         NSWorkspace.shared.open(url.deletingLastPathComponent())
     }
-    @objc private func menuCopyPath() {
-        guard let item = selectedEntry() else { return }
-        let path: String
-        switch item.action {
-        case .app(let url), .file(let url, _, _): path = url.path
-        default: return
-        }
+
+    private func copyTextAndClose(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(path, forType: .string)
+        pb.setString(text, forType: .string)
         close()
     }
-    @objc private func menuQuitApp() {
-        guard let item = selectedEntry(), case .app(let url) = item.action else { return }
+
+    private func quitApp(at url: URL) {
         runningApp(for: url)?.terminate()
         close()
     }
-    @objc private func menuOpenSettings() {
+
+    private func openSettings() {
         let perform = runCommand
         close()
         perform("core.settings")
     }
 
+    private func recordUsage(for entry: LauncherEntry, query: String? = nil) {
+        if case .calculation = entry.action { return }
+        usageStore?.record(id: entry.identity, query: query ?? search.stringValue)
+    }
+
     private func execute(_ index: Int) {
-        guard !launching, let result = entry(at: index) else { return }
+        guard let result = entry(at: index) else { return }
+        execute(result)
+    }
+
+    private func execute(_ result: LauncherEntry) {
+        guard !launching else { return }
         switch result.action {
         case .command(let id):
+            recordUsage(for: result)
             let perform = runCommand
             close()
             perform(id)
         case .systemSetting(let url):
+            recordUsage(for: result)
             close()
             NSWorkspace.shared.open(url)
         case .file(let url, _, _):
+            recordUsage(for: result)
             close()
             NSWorkspace.shared.open(url)
         case .app(let url):
+            let querySnapshot = search.stringValue
             launching = true
             NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] _, error in
                 let message = error?.localizedDescription
@@ -759,9 +1003,14 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                         alert.messageText = "无法打开\(result.title)"
                         alert.informativeText = message
                         alert.beginSheetModal(for: self)
-                    } else { close() }
+                    } else {
+                        self.recordUsage(for: result, query: querySnapshot)
+                        self.close()
+                    }
                 }
             }
+        case .calculation(let calc):
+            copyTextAndClose(calc.copyText)
         }
     }
 }
@@ -802,6 +1051,11 @@ private final class LauncherGlassView: NSVisualEffectView {
 
 @MainActor
 private final class HoverTableView: NSTableView {
+    var hoverEnabled = true {
+        didSet {
+            if !hoverEnabled { setHovered(-1) }
+        }
+    }
     private var hoveredRow = -1
     private var tracking: NSTrackingArea?
 
@@ -814,6 +1068,7 @@ private final class HoverTableView: NSTableView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        guard hoverEnabled else { return }
         let point = convert(event.locationInWindow, from: nil)
         setHovered(row(at: point))
     }
@@ -959,6 +1214,7 @@ private final class ResultCell: NSTableCellView {
         case .app(let url), .file(let url, _, _): url.path
         case .systemSetting: "系统设置 · \(entry.title)"
         case .command: entry.title
+        case .calculation(let calc): "\(calc.expression) = \(calc.formatted)"
         }
         glyph.image = image
     }
@@ -967,7 +1223,7 @@ private final class ResultCell: NSTableCellView {
 @MainActor
 private final class FooterBarView: NSView {
     var onPrimary: (() -> Void)?
-    var onActions: ((NSView) -> Void)?
+    var onActions: (() -> Void)?
 
     private let pill = ActionPillContainer()
     private let primaryLabel = NSTextField(labelWithString: "打开")
@@ -997,8 +1253,7 @@ private final class FooterBarView: NSView {
         actionsStack.translatesAutoresizingMaskIntoConstraints = false
         actionsButton.addSubview(actionsStack)
         actionsButton.onClick = { [weak self] in
-            guard let self else { return }
-            self.onActions?(self.actionsButton)
+            self?.onActions?()
         }
 
         for v in [primaryArea, sep, actionsButton] as [NSView] {
@@ -1091,5 +1346,502 @@ private final class ClickableView: NSView {
     override func mouseUp(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if bounds.contains(p) { onClick?() }
+    }
+}
+
+@MainActor
+private final class ActionsOverlayView: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private enum OverlayRow {
+        case header(String, showDivider: Bool)
+        case action(LauncherAction)
+    }
+
+    private static let searchHeight: CGFloat = 36
+    private static let headerHeight: CGFloat = 22
+    private static let dividerHeaderHeight: CGFloat = 28
+    private static let rowHeight: CGFloat = 32
+    private static let rowSpacing: CGFloat = 2
+    private static let listPadding: CGFloat = 4
+    private static let maxListHeight: CGFloat = 8 * (rowHeight + rowSpacing)
+
+    var onActivate: ((LauncherAction) -> Void)?
+    var onHeightChange: ((CGFloat) -> Void)?
+
+    let searchField = NSTextField()
+
+    private let clipView = NSView()
+    private let blur = NSVisualEffectView()
+    private let tintView = NSView()
+    private let scroll = NSScrollView()
+    private let table = OverlayTableView()
+    private let emptyLabel = NSTextField(labelWithString: "没有匹配的操作")
+
+    private var allActions: [LauncherAction] = []
+    private var displayRows: [OverlayRow] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.32
+        layer?.shadowRadius = 16
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        clipView.wantsLayer = true
+        clipView.layer?.cornerRadius = 12
+        clipView.layer?.masksToBounds = true
+        clipView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(clipView)
+        NSLayoutConstraint.activate([
+            clipView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            clipView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            clipView.topAnchor.constraint(equalTo: topAnchor),
+            clipView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+
+        tintView.wantsLayer = true
+
+        let searchContainer = NSView()
+        let searchIcon = NSImageView()
+        searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12.5, weight: .regular))
+        searchIcon.contentTintColor = .tertiaryLabelColor
+        searchIcon.imageScaling = .scaleProportionallyDown
+        searchIcon.setAccessibilityElement(false)
+
+        searchField.placeholderString = "搜索操作…"
+        searchField.setAccessibilityLabel("搜索操作")
+        searchField.font = .systemFont(ofSize: 13, weight: .regular)
+        searchField.textColor = .labelColor
+        searchField.isBezeled = false
+        searchField.focusRingType = .none
+        searchField.drawsBackground = false
+        searchField.lineBreakMode = .byTruncatingTail
+        searchField.delegate = self
+
+        for v in [searchIcon, searchField] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            searchContainer.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            searchIcon.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor, constant: 12),
+            searchIcon.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
+            searchIcon.widthAnchor.constraint(equalToConstant: 16),
+            searchIcon.heightAnchor.constraint(equalToConstant: 16),
+
+            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 7),
+            searchField.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -12),
+            searchField.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor)
+        ])
+
+        let hairline = HairlineView()
+
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.scrollerStyle = .overlay
+        scroll.automaticallyAdjustsContentInsets = false
+
+        table.headerView = nil
+        table.style = .plain
+        table.rowHeight = Self.rowHeight
+        table.intercellSpacing = NSSize(width: 0, height: Self.rowSpacing)
+        table.backgroundColor = .clear
+        table.selectionHighlightStyle = .regular
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        let column = NSTableColumn(identifier: .init("action"))
+        column.width = 300
+        column.resizingMask = [.autoresizingMask]
+        table.addTableColumn(column)
+        table.delegate = self
+        table.dataSource = self
+        table.setAccessibilityLabel("操作列表")
+        table.isSelectableRow = { [weak self] row in
+            self?.isSelectable(row) == true
+        }
+        table.onHoverRow = { [weak self] row in
+            self?.select(row)
+        }
+        table.onActivateRow = { [weak self] row in
+            self?.activateRow(row)
+        }
+        scroll.documentView = table
+
+        emptyLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.isHidden = true
+
+        for v in [blur, tintView, searchContainer, hairline, scroll, emptyLabel] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            clipView.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            blur.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            blur.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
+            blur.topAnchor.constraint(equalTo: clipView.topAnchor),
+            blur.bottomAnchor.constraint(equalTo: clipView.bottomAnchor),
+
+            tintView.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            tintView.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
+            tintView.topAnchor.constraint(equalTo: clipView.topAnchor),
+            tintView.bottomAnchor.constraint(equalTo: clipView.bottomAnchor),
+
+            searchContainer.topAnchor.constraint(equalTo: clipView.topAnchor),
+            searchContainer.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            searchContainer.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
+            searchContainer.heightAnchor.constraint(equalToConstant: Self.searchHeight),
+
+            hairline.topAnchor.constraint(equalTo: searchContainer.bottomAnchor),
+            hairline.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            hairline.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
+            hairline.heightAnchor.constraint(equalToConstant: 1),
+
+            scroll.topAnchor.constraint(equalTo: hairline.bottomAnchor, constant: Self.listPadding),
+            scroll.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: clipView.bottomAnchor, constant: -Self.listPadding),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scroll.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        layer?.cornerRadius = 12
+        layer?.borderColor = Theme.hairline.cgColor
+        layer?.borderWidth = 1
+        tintView.layer?.backgroundColor = Theme.panelTint.cgColor
+    }
+
+    var selectedAction: LauncherAction? {
+        guard displayRows.indices.contains(table.selectedRow),
+              case .action(let action) = displayRows[table.selectedRow] else { return nil }
+        return action
+    }
+
+    var visibleActionTitles: [String] {
+        displayRows.compactMap { row in
+            if case .action(let action) = row { return action.title }
+            return nil
+        }
+    }
+
+    @discardableResult
+    func configure(actions: [LauncherAction]) -> CGFloat {
+        allActions = actions
+        searchField.stringValue = ""
+        return rebuildRows()
+    }
+
+    func clear() {
+        allActions.removeAll()
+        displayRows.removeAll()
+        searchField.stringValue = ""
+        table.reloadData()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        let height = rebuildRows()
+        onHeightChange?(height)
+    }
+
+    func moveSelection(delta: Int) {
+        guard !displayRows.isEmpty else { return }
+        let idx = table.selectedRow
+        if idx < 0 || idx >= displayRows.count {
+            if let first = firstSelectableRow() { select(first) }
+            return
+        }
+        let step = delta >= 0 ? 1 : -1
+        var next = idx + step
+        while displayRows.indices.contains(next) {
+            if isSelectable(next) {
+                select(next)
+                return
+            }
+            next += step
+        }
+    }
+
+    @discardableResult
+    private func rebuildRows() -> CGFloat {
+        let q = LauncherSearch.normalized(searchField.stringValue)
+        var rows: [OverlayRow] = []
+        let sections: [LauncherAction.Section] = [.item, .settings]
+
+        for section in sections {
+            let candidates = allActions.filter { $0.section == section }
+            let matched: [LauncherAction]
+            if q.isEmpty {
+                matched = candidates
+            } else {
+                matched = candidates.enumerated().compactMap { index, action -> (action: LauncherAction, score: Int, index: Int)? in
+                    guard let score = action.searchKeys.compactMap({ LauncherSearch.score(query: q, in: $0) }).max() else { return nil }
+                    return (action, score, index)
+                }.sorted { a, b in
+                    if a.score != b.score { return a.score > b.score }
+                    return a.index < b.index
+                }.map(\.action)
+            }
+            guard !matched.isEmpty else { continue }
+            rows.append(.header(section.rawValue, showDivider: !rows.isEmpty))
+            rows += matched.map { .action($0) }
+        }
+
+        displayRows = rows
+        emptyLabel.isHidden = !displayRows.isEmpty
+        table.reloadData()
+
+        if let first = firstSelectableRow() {
+            select(first)
+        } else {
+            table.deselectAll(nil)
+        }
+
+        let contentHeight: CGFloat = displayRows.reduce(0) { sum, row in
+            switch row {
+            case .header(_, let showDivider):
+                return sum + (showDivider ? Self.dividerHeaderHeight : Self.headerHeight) + Self.rowSpacing
+            case .action:
+                return sum + Self.rowHeight + Self.rowSpacing
+            }
+        }
+        let listHeight = displayRows.isEmpty ? 52 : min(Self.maxListHeight, max(Self.rowHeight + Self.rowSpacing, contentHeight))
+        return Self.searchHeight + 1 + Self.listPadding * 2 + listHeight
+    }
+
+    private func isSelectable(_ row: Int) -> Bool {
+        guard displayRows.indices.contains(row) else { return false }
+        if case .action = displayRows[row] { return true }
+        return false
+    }
+
+    private func firstSelectableRow() -> Int? {
+        displayRows.firstIndex {
+            if case .action = $0 { return true }
+            return false
+        }
+    }
+
+    private func select(_ row: Int) {
+        guard isSelectable(row) else { return }
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+    }
+
+    private func activateRow(_ row: Int) {
+        guard displayRows.indices.contains(row), case .action(let action) = displayRows[row] else { return }
+        onActivate?(action)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { displayRows.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard displayRows.indices.contains(row) else { return Self.rowHeight }
+        switch displayRows[row] {
+        case .header(_, let showDivider): return showDivider ? Self.dividerHeaderHeight : Self.headerHeight
+        case .action: return Self.rowHeight
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        isSelectable(row)
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        guard displayRows.indices.contains(row) else { return NSTableRowView() }
+        switch displayRows[row] {
+        case .header: return SectionTableRowView()
+        case .action: return OverlayRowView()
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard displayRows.indices.contains(row) else { return nil }
+        switch displayRows[row] {
+        case .header(let title, let showDivider):
+            let reuse = NSUserInterfaceItemIdentifier("overlay-section")
+            let view = tableView.makeView(withIdentifier: reuse, owner: self) as? OverlaySectionCell ?? OverlaySectionCell()
+            view.identifier = reuse
+            view.setTitle(title, showDivider: showDivider)
+            return view
+        case .action(let action):
+            let reuse = NSUserInterfaceItemIdentifier("overlay-action")
+            let view = tableView.makeView(withIdentifier: reuse, owner: self) as? OverlayActionCell ?? OverlayActionCell()
+            view.identifier = reuse
+            view.set(action)
+            return view
+        }
+    }
+}
+
+@MainActor
+private final class OverlayTableView: NSTableView {
+    var isSelectableRow: ((Int) -> Bool)?
+    var onHoverRow: ((Int) -> Void)?
+    var onActivateRow: ((Int) -> Void)?
+
+    private var tracking: NSTrackingArea?
+    private var pressedRow = -1
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let r = row(at: point)
+        if r >= 0, isSelectableRow?(r) == true, r != selectedRow {
+            onHoverRow?(r)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let r = row(at: point)
+        if r >= 0, isSelectableRow?(r) == true {
+            pressedRow = r
+            onHoverRow?(r)
+        } else {
+            pressedRow = -1
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let r = row(at: point)
+        let target = pressedRow
+        pressedRow = -1
+        if r >= 0, r == target, isSelectableRow?(r) == true {
+            onActivateRow?(r)
+        }
+    }
+}
+
+@MainActor
+private final class OverlaySectionCell: NSTableCellView {
+    private let hairline = HairlineView()
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.textColor = .tertiaryLabelColor
+        for v in [hairline, label] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            hairline.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            hairline.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            hairline.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            hairline.heightAnchor.constraint(equalToConstant: 1),
+
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setTitle(_ text: String, showDivider: Bool) {
+        label.stringValue = text
+        hairline.isHidden = !showDivider
+    }
+}
+
+@MainActor
+private final class OverlayRowView: NSTableRowView {
+    override var isEmphasized: Bool {
+        get { false }
+        set { }
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        let rect = bounds.insetBy(dx: 6, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        Theme.rowSelection.setFill()
+        path.fill()
+        Theme.rowSelectionBorder.setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+    }
+}
+
+@MainActor
+private final class OverlayActionCell: NSTableCellView {
+    private let glyph = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let shortcutStack = NSStackView()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        glyph.imageScaling = .scaleProportionallyDown
+        titleLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        shortcutStack.orientation = .horizontal
+        shortcutStack.spacing = 3
+        shortcutStack.alignment = .centerY
+        shortcutStack.setContentHuggingPriority(.required, for: .horizontal)
+        shortcutStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        for v in [glyph, titleLabel, shortcutStack] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            glyph.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            glyph.centerYAnchor.constraint(equalTo: centerYAnchor),
+            glyph.widthAnchor.constraint(equalToConstant: 16),
+            glyph.heightAnchor.constraint(equalToConstant: 16),
+
+            titleLabel.leadingAnchor.constraint(equalTo: glyph.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: shortcutStack.leadingAnchor, constant: -8),
+
+            shortcutStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            shortcutStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func set(_ action: LauncherAction) {
+        titleLabel.stringValue = action.title
+        titleLabel.textColor = action.isDestructive ? .systemRed : .labelColor
+
+        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        glyph.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: action.title)?
+            .withSymbolConfiguration(config)
+        glyph.contentTintColor = action.isDestructive ? .systemRed : .secondaryLabelColor
+
+        for view in shortcutStack.arrangedSubviews {
+            shortcutStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for key in action.shortcutKeys {
+            shortcutStack.addArrangedSubview(KeycapView(key))
+        }
+        shortcutStack.isHidden = action.shortcutKeys.isEmpty
     }
 }

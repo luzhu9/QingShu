@@ -37,11 +37,15 @@ final class FileSearchEngine {
         FileSearchMatcher.shouldQuery(activeQuery) && (indexTask != nil || queryTask != nil)
     }
     private var onUpdate: ((String, [FileSearchResult]) -> Void)?
+    private weak var usageStore: UsageStore?
 
-    init(config: Config, onUpdate: @escaping (String, [FileSearchResult]) -> Void) {
+    init(config: Config,
+         usageStore: UsageStore? = nil,
+         onUpdate: @escaping (String, [FileSearchResult]) -> Void) {
         self.config = config
-        self.homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        self.homePath = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path).standardizedFileURL.path
         self.allowLibrary = config.customFolders.contains { $0.contains("/Library") }
+        self.usageStore = usageStore
         self.onUpdate = onUpdate
 
         let roots = Self.localScanRoots(customFolders: config.customFolders, homePath: homePath)
@@ -68,6 +72,7 @@ final class FileSearchEngine {
         queryTask?.cancel()
         queryTask = nil
         localEntries.removeAll(keepingCapacity: false)
+        usageStore = nil
         onUpdate = nil
     }
 
@@ -87,7 +92,10 @@ final class FileSearchEngine {
 
         let normQuery = LauncherSearch.normalized(rawQuery)
         let tokens = FileSearchMatcher.tokens(for: rawQuery)
-        let immediate = Self.matchLocal(entries: localEntries, query: normQuery, tokens: tokens, limit: limit)
+        let scorer: UsageQueryScorer? = (usageStore?.history.isEmpty == false)
+            ? usageStore?.history.scorer(forNormalizedQuery: normQuery)
+            : nil
+        let immediate = Self.matchLocal(entries: localEntries, query: normQuery, tokens: tokens, limit: limit, scorer: scorer)
 
         let scopes = config.customFolders.isEmpty ? [homePath] : config.customFolders
         let home = homePath
@@ -129,9 +137,19 @@ final class FileSearchEngine {
 
     private func publishCurrentResults() {
         guard FileSearchMatcher.shouldQuery(activeQuery) else { return }
-        let local = Self.matchLocal(entries: localEntries, query: LauncherSearch.normalized(activeQuery),
-                                    tokens: FileSearchMatcher.tokens(for: activeQuery), limit: activeLimit * 2)
-        onUpdate?(activeQuery, Self.merge(spotlight: spotlightHits, local: local, limit: activeLimit))
+        let normQuery = LauncherSearch.normalized(activeQuery)
+        let scorer: UsageQueryScorer? = (usageStore?.history.isEmpty == false)
+            ? usageStore?.history.scorer(forNormalizedQuery: normQuery)
+            : nil
+        let local = Self.matchLocal(
+            entries: localEntries,
+            query: normQuery,
+            tokens: FileSearchMatcher.tokens(for: activeQuery),
+            limit: activeLimit * 2,
+            scorer: scorer
+        )
+        let merged = Self.merge(spotlight: spotlightHits, local: local, limit: activeLimit, scorer: scorer)
+        onUpdate?(activeQuery, merged)
     }
 
     // MARK: - Helpers (nonisolated, pure background work)
@@ -140,11 +158,11 @@ final class FileSearchEngine {
         let fm = FileManager.default
         if !customFolders.isEmpty {
             return customFolders
-                .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+                .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
                 .filter { fm.fileExists(atPath: $0.path) }
         }
         let defaults = ["Desktop", "Documents", "Downloads"].map {
-            URL(fileURLWithPath: homePath).appendingPathComponent($0)
+            URL(fileURLWithPath: homePath).appendingPathComponent($0).standardizedFileURL
         }
         return defaults.filter { fm.fileExists(atPath: $0.path) }
     }
@@ -173,7 +191,7 @@ final class FileSearchEngine {
 
             for case let url as URL in walk {
                 if Task.isCancelled || results.count >= maxEntries { return results }
-                let path = url.path
+                let path = url.standardizedFileURL.path
 
                 if FileSearchMatcher.shouldIgnore(path: path, homePath: homePath, showHidden: showHidden, allowLibrary: allowLibrary, scopeRoot: root.path) {
                     if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
@@ -212,11 +230,13 @@ final class FileSearchEngine {
         return results
     }
 
-    private nonisolated static func matchLocal(entries: [LocalEntry],
-                                               query: String,
-                                               tokens: [String],
-                                               limit: Int) -> [FileSearchResult] {
+    private static func matchLocal(entries: [LocalEntry],
+                                   query: String,
+                                   tokens: [String],
+                                   limit: Int,
+                                   scorer: UsageQueryScorer? = nil) -> [FileSearchResult] {
         guard !entries.isEmpty else { return [] }
+        let activeScorer = (scorer?.isEmpty == false) ? scorer : nil
         let now = Date()
         var matched: [FileSearchResult] = []
         for entry in entries {
@@ -229,13 +249,14 @@ final class FileSearchEngine {
                 modifiedAt: entry.modifiedAt,
                 now: now
             ) else { continue }
+            let boost = activeScorer?.fileBonus(forPath: entry.path) ?? 0
             matched.append(FileSearchResult(
                 path: entry.path,
                 name: entry.name,
                 parentDisplay: entry.parentDisplay,
                 isDirectory: entry.isDirectory,
                 modifiedAt: entry.modifiedAt,
-                score: s
+                score: s + boost
             ))
         }
         return rank(matched, limit: limit)
@@ -254,7 +275,7 @@ final class FileSearchEngine {
         guard let query = MDQueryCreate(kCFAllocatorDefault, predicate as CFString, attrs, sortAttrs) else { return [] }
 
         MDQuerySetSortOptionFlagsForAttribute(query, kMDItemContentModificationDate, kMDQueryReverseSortOrderFlag.rawValue)
-        let expandedScopes = scopes.map { ($0 as NSString).expandingTildeInPath }
+        let expandedScopes = scopes.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path }
         MDQuerySetSearchScope(query, expandedScopes as CFArray, 0)
         MDQuerySetMaxCount(query, 120)
 
@@ -270,7 +291,8 @@ final class FileSearchEngine {
             if Task.isCancelled { return [] }
             guard let raw = MDQueryGetResultAtIndex(query, i) else { continue }
             let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
-            guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
+            guard let rawPath = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
+            let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
             let matchedScope = expandedScopes.first { scope in
                 let prefix = scope.hasSuffix("/") ? scope : scope + "/"
                 return path.hasPrefix(prefix)
@@ -306,13 +328,30 @@ final class FileSearchEngine {
         return hits
     }
 
-    private nonisolated static func merge(spotlight: [FileSearchResult],
-                                          local: [FileSearchResult],
-                                          limit: Int) -> [FileSearchResult] {
+    private static func merge(spotlight: [FileSearchResult],
+                              local: [FileSearchResult],
+                              limit: Int,
+                              scorer: UsageQueryScorer? = nil) -> [FileSearchResult] {
+        let activeScorer = (scorer?.isEmpty == false) ? scorer : nil
+        let boostedSpotlight: [FileSearchResult]
+        if let activeScorer {
+            boostedSpotlight = spotlight.map { item in
+                FileSearchResult(
+                    path: item.path,
+                    name: item.name,
+                    parentDisplay: item.parentDisplay,
+                    isDirectory: item.isDirectory,
+                    modifiedAt: item.modifiedAt,
+                    score: item.score + activeScorer.fileBonus(forPath: item.path)
+                )
+            }
+        } else {
+            boostedSpotlight = spotlight
+        }
         var bestByPath: [String: FileSearchResult] = [:]
-        bestByPath.reserveCapacity(spotlight.count + local.count)
-        for item in spotlight + local {
-            let key = URL(fileURLWithPath: item.path).standardizedFileURL.path
+        bestByPath.reserveCapacity(boostedSpotlight.count + local.count)
+        for item in boostedSpotlight + local {
+            let key = item.path
             if let existing = bestByPath[key] {
                 if item.score > existing.score {
                     bestByPath[key] = item
@@ -324,7 +363,7 @@ final class FileSearchEngine {
         return rank(Array(bestByPath.values), limit: limit)
     }
 
-    private nonisolated static func rank(_ items: [FileSearchResult], limit: Int) -> [FileSearchResult] {
+    private static func rank(_ items: [FileSearchResult], limit: Int) -> [FileSearchResult] {
         let sorted = items.sorted { a, b in
             if a.score != b.score { return a.score > b.score }
             let ta = a.modifiedAt?.timeIntervalSince1970 ?? 0
