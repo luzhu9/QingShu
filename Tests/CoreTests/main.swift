@@ -38,5 +38,5 @@ func checkConfig() throws {
     try Data("{}".utf8).write(to: store.url)
     do { _ = try store.load(); fatalError("invalid JSON schema accepted") } catch is DecodingError { }
 }
-checkRegistry(); try checkConfig(); testHotkeys(); testSearch(); testWindowLoop()
-print("PASS: registry lifecycle, JSON persistence/validation, hotkeys, search")
+checkRegistry(); try checkConfig(); testHotkeys(); testSearch(); testWindowLoop(); testUsageRanking(); testCalculator()
+print("PASS: registry lifecycle, JSON persistence/validation, hotkeys, search, usage ranking, calculator")

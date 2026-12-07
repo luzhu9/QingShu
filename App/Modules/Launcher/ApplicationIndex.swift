@@ -7,6 +7,7 @@ struct LauncherEntry: Sendable {
         case file(URL, isDirectory: Bool, modifiedAt: Date?)
         case systemSetting(URL)
         case command(String)
+        case calculation(CalculationResult)
     }
 
     let title: String
@@ -22,6 +23,7 @@ struct LauncherEntry: Sendable {
         case .file: return ""
         case .systemSetting: return "系统设置"
         case .command: return "命令"
+        case .calculation: return "计算结果"
         }
     }
 
@@ -31,6 +33,7 @@ struct LauncherEntry: Sendable {
         case .file(_, let isDir, _): return isDir ? "打开文件夹" : "打开文件"
         case .systemSetting: return "打开设置"
         case .command: return "执行命令"
+        case .calculation: return "复制结果"
         }
     }
 
@@ -40,6 +43,7 @@ struct LauncherEntry: Sendable {
         case .file(let url, _, _): return "file:\(url.path)"
         case .systemSetting(let url): return "pref:\(url.absoluteString)"
         case .command(let id): return "cmd:\(id)"
+        case .calculation: return "calc:result"
         }
     }
 
@@ -61,8 +65,17 @@ struct LauncherEntry: Sendable {
         self.title = file.name
         self.subtitle = file.parentDisplay
         self.keys = []
-        self.action = .file(URL(fileURLWithPath: file.path), isDirectory: file.isDirectory, modifiedAt: file.modifiedAt)
+        self.action = .file(URL(fileURLWithPath: file.path).standardizedFileURL, isDirectory: file.isDirectory, modifiedAt: file.modifiedAt)
         self.iconStyle = nil
+        self.badge = nil
+    }
+
+    init(calculation: CalculationResult) {
+        self.title = "= \(calculation.formatted)"
+        self.subtitle = calculation.expression
+        self.keys = []
+        self.action = .calculation(calculation)
+        self.iconStyle = .orange("plus.forwardslash.minus")
         self.badge = nil
     }
 }

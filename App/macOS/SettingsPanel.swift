@@ -59,6 +59,8 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     private let retry: () -> Void
     private let health: () -> HotkeyHealth
     private let configURL: URL
+    private let usageCount: () -> Int
+    private let clearUsage: () -> Void
     private var lastHealth: HotkeyHealth?
     private var healthTimer: Timer?
 
@@ -94,13 +96,17 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
          suspend: @escaping (Bool) -> Void,
          retry: @escaping () -> Void,
          health: @escaping () -> HotkeyHealth = { .noBindings },
-         configURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu/config.json")) {
+         configURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu/config.json"),
+         usageCount: @escaping () -> Int = { 0 },
+         clearUsage: @escaping () -> Void = {}) {
         self.read = read
         self.change = change
         self.suspend = suspend
         self.retry = retry
         self.health = health
         self.configURL = configURL
+        self.usageCount = usageCount
+        self.clearUsage = clearUsage
 
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 780, height: 610),
@@ -486,6 +492,28 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
                 title: "中文拼音与错字容错",
                 subtitle: "自动支持全拼（weixin）、首字母（wx）与单字容错（weixim / YAC→YAB）",
                 trailing: "本地离线"
+            ),
+            makeInfoRow(
+                title: "快捷计算",
+                subtitle: "直接输入算式（如 128*9、200*15%、(12+8)/4）即时计算，回车复制结果",
+                trailing: "本地离线"
+            )
+        ])
+
+        addSectionHeader("使用习惯")
+        let count = usageCount()
+        let clearUsageBtn = ClosureButton(title: "清除使用记录") { [weak self] in
+            self?.confirmClearUsage()
+        }
+        clearUsageBtn.controlSize = .small
+        clearUsageBtn.isEnabled = count > 0
+        addCard([
+            makeControlRow(
+                title: "按使用习惯排序",
+                subtitle: count > 0
+                    ? "已记录 \(count) 个常用条目与搜索词偏好，仅保存在本机，不上传。"
+                    : "会根据打开频率与搜索词自动优化排序，仅保存在本机，不上传。",
+                control: clearUsageBtn
             )
         ])
 
@@ -1392,6 +1420,23 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     @objc private func openAX() { PermissionCenter.openAccessibility() }
     @objc private func openScreenCapture() { PermissionCenter.openScreenCapture() }
     @objc private func check() { endRecording(); retry(); refreshUI() }
+
+    private func confirmClearUsage() {
+        let alert = NSAlert()
+        alert.messageText = "清除使用记录？"
+        alert.informativeText = "将清空所有条目的打开频率与搜索词排序偏好，不影响其他设置。"
+        alert.addButton(withTitle: "清除")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: self) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.clearUsage()
+                self.rebuildDetail()
+                self.flash(title: "已清除使用记录")
+            }
+        }
+    }
     @objc private func revealConfig() {
         if FileManager.default.fileExists(atPath: configURL.path) {
             NSWorkspace.shared.activateFileViewerSelecting([configURL])

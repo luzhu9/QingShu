@@ -44,10 +44,12 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
     }()
 
     private let options: Options
+    private let usageStore: UsageStore?
     private let runCommand: @MainActor (String) -> Void
     private var entries: [LauncherEntry]
     private var primaryMatches: [(LauncherEntry, Int)] = []
     private var fileMatches: [LauncherEntry] = []
+    private var calculationResult: CalculationResult?
     private var displayRows: [DisplayRow] = []
     private var fileEngine: FileSearchEngine?
     private var scan: Task<Void, Never>?
@@ -57,8 +59,10 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
 
     init(commands: [(id: String, title: String)],
          options: Options = Options(),
+         usageStore: UsageStore? = nil,
          runCommand: @escaping @MainActor (String) -> Void) {
         self.options = options
+        self.usageStore = usageStore
         self.runCommand = runCommand
 
         var initial: [LauncherEntry] = commands.map { cmd in
@@ -94,9 +98,13 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                 customFolders: options.fileSearchFolders,
                 showHidden: options.fileSearchShowHidden
             )
-            fileEngine = FileSearchEngine(config: cfg) { [weak self] query, files in
-                self?.didReceiveFiles(for: query, files: files)
-            }
+            fileEngine = FileSearchEngine(
+                config: cfg,
+                usageStore: usageStore,
+                onUpdate: { [weak self] query, files in
+                    self?.didReceiveFiles(for: query, files: files)
+                }
+            )
         }
 
         refresh()
@@ -119,6 +127,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         fileEngine?.stop()
         fileEngine = nil
         fileMatches.removeAll()
+        calculationResult = nil
         icons.removeAllObjects()
         badgeCache.removeAll()
         super.close()
@@ -288,6 +297,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         if !shouldShowBody {
             primaryMatches.removeAll()
             fileMatches.removeAll()
+            calculationResult = nil
             displayRows.removeAll()
             if triggerFiles { _ = fileEngine?.search("") }
             table.reloadData()
@@ -296,21 +306,49 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         }
 
         if q.isEmpty {
-            let commands = entries.filter {
-                if case .command = $0.action { return true }
+            calculationResult = nil
+            let now = Date()
+            let usage = usageStore?.history
+            var frequent: [(entry: LauncherEntry, weight: Double)] = []
+            var frequentIDs = Set<String>()
+            var frequentAppCount = 0
+            if let usage, !usage.isEmpty {
+                for item in entries {
+                    let w = usage.frecencyWeight(for: item.identity, now: now)
+                    guard w > 0 else { continue }
+                    frequent.append((item, w))
+                    frequentIDs.insert(item.identity)
+                    if case .app = item.action { frequentAppCount += 1 }
+                }
+                frequent.sort { a, b in
+                    if a.weight != b.weight { return a.weight > b.weight }
+                    let rankA = categoryOrder(a.entry.action), rankB = categoryOrder(b.entry.action)
+                    if rankA != rankB { return rankA < rankB }
+                    let order = a.entry.title.localizedStandardCompare(b.entry.title)
+                    return order == .orderedSame ? a.entry.identity < b.entry.identity : order == .orderedAscending
+                }
+            }
+            let unusedCommands = entries.filter {
+                if case .command = $0.action { return !frequentIDs.contains($0.identity) }
                 return false
             }
-            let apps = entries.filter {
-                if case .app = $0.action { return true }
+            let unusedApps = entries.filter {
+                if case .app = $0.action { return !frequentIDs.contains($0.identity) }
                 return false
             }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-            primaryMatches = (commands + Array(apps.prefix(24))).map { ($0, 0) }
+            let remainingAppSlots = max(0, 24 - frequentAppCount)
+            primaryMatches = (frequent.map(\.entry) + unusedCommands + Array(unusedApps.prefix(remainingAppSlots))).map { ($0, 0) }
             fileMatches.removeAll()
             if triggerFiles { _ = fileEngine?.search("") }
         } else {
+            calculationResult = Calculator.evaluate(raw)
+            let now = Date()
+            let usage = usageStore?.history
+            let scorer = (usage?.isEmpty == false) ? usage?.scorer(forNormalizedQuery: q, now: now) : nil
             primaryMatches = entries.compactMap { item -> (LauncherEntry, Int)? in
                 guard let rank = item.keys.compactMap({ LauncherSearch.score(query: q, in: $0) }).max() else { return nil }
-                return (item, rank)
+                let boost = scorer?.bonus(for: item.identity) ?? 0
+                return (item, rank + boost)
             }.sorted { a, b in
                 if a.1 != b.1 { return a.1 > b.1 }
                 let rankA = categoryOrder(a.0.action), rankB = categoryOrder(b.0.action)
@@ -342,6 +380,10 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                 rows += primaryMatches.map { .entry($0.0) }
             }
         } else {
+            if let calc = calculationResult {
+                rows.append(.header("计算结果"))
+                rows.append(.entry(LauncherEntry(calculation: calc)))
+            }
             if !primaryMatches.isEmpty {
                 // When files also match, cap weak secondary app/command hits so the Files section is immediately visible.
                 let visiblePrimary: [(LauncherEntry, Int)]
@@ -384,6 +426,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
 
     private func categoryOrder(_ action: LauncherEntry.Action) -> Int {
         switch action {
+        case .calculation: return -1
         case .app: return 0
         case .command: return 1
         case .systemSetting: return 2
@@ -486,6 +529,8 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             status = "系统设置 · \(entry.title)"
         case .command:
             status = "\(entry.subtitle ?? "轻枢") · \(entry.title)"
+        case .calculation(let calc):
+            status = "\(calc.expression) = \(calc.formatted) · 回车复制 \(calc.copyText)"
         }
         footer.update(status: status, primaryTitle: entry.primaryActionLabel, enabled: true)
     }
@@ -599,7 +644,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             let icon = NSWorkspace.shared.icon(forFile: url.path)
             icons.setObject(icon, forKey: url as NSURL)
             return icon
-        case .systemSetting, .command:
+        case .systemSetting, .command, .calculation:
             let style = entry.iconStyle ?? .slate("command")
             let key = entry.identity
             if let cached = badgeCache[key] { return cached }
@@ -618,6 +663,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         guard let item = selectedEntry() else { return }
         switch item.action {
         case .app(let url), .file(let url, _, _):
+            recordUsage(for: item)
             close()
             NSWorkspace.shared.activateFileViewerSelecting([url])
         default:
@@ -629,6 +675,7 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         guard let item = selectedEntry() else { return }
         switch item.action {
         case .file(let url, _, _), .app(let url):
+            recordUsage(for: item)
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects([url as NSURL])
@@ -685,6 +732,15 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
             }
         case .systemSetting, .command:
             break
+        case .calculation(let calc):
+            if calc.formatted != calc.copyText {
+                let copyFormatted = NSMenuItem(title: "复制带千分位结果（\(calc.formatted)）", action: #selector(menuCopyFormattedCalculation), keyEquivalent: "")
+                copyFormatted.target = self
+                menu.addItem(copyFormatted)
+            }
+            let copyFull = NSMenuItem(title: "复制完整算式", action: #selector(menuCopyFullCalculation), keyEquivalent: "")
+            copyFull.target = self
+            menu.addItem(copyFull)
         }
 
         menu.addItem(.separator())
@@ -734,20 +790,45 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
         perform("core.settings")
     }
 
+    @objc private func menuCopyFormattedCalculation() {
+        guard let item = selectedEntry(), case .calculation(let calc) = item.action else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(calc.formatted, forType: .string)
+        close()
+    }
+
+    @objc private func menuCopyFullCalculation() {
+        guard let item = selectedEntry(), case .calculation(let calc) = item.action else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("\(calc.expression) = \(calc.copyText)", forType: .string)
+        close()
+    }
+
+    private func recordUsage(for entry: LauncherEntry, query: String? = nil) {
+        if case .calculation = entry.action { return }
+        usageStore?.record(id: entry.identity, query: query ?? search.stringValue)
+    }
+
     private func execute(_ index: Int) {
         guard !launching, let result = entry(at: index) else { return }
         switch result.action {
         case .command(let id):
+            recordUsage(for: result)
             let perform = runCommand
             close()
             perform(id)
         case .systemSetting(let url):
+            recordUsage(for: result)
             close()
             NSWorkspace.shared.open(url)
         case .file(let url, _, _):
+            recordUsage(for: result)
             close()
             NSWorkspace.shared.open(url)
         case .app(let url):
+            let querySnapshot = search.stringValue
             launching = true
             NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] _, error in
                 let message = error?.localizedDescription
@@ -759,9 +840,17 @@ final class LauncherPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, 
                         alert.messageText = "无法打开\(result.title)"
                         alert.informativeText = message
                         alert.beginSheetModal(for: self)
-                    } else { close() }
+                    } else {
+                        self.recordUsage(for: result, query: querySnapshot)
+                        self.close()
+                    }
                 }
             }
+        case .calculation(let calc):
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(calc.copyText, forType: .string)
+            close()
         }
     }
 }
@@ -959,6 +1048,7 @@ private final class ResultCell: NSTableCellView {
         case .app(let url), .file(let url, _, _): url.path
         case .systemSetting: "系统设置 · \(entry.title)"
         case .command: entry.title
+        case .calculation(let calc): "\(calc.expression) = \(calc.formatted)"
         }
         glyph.image = image
     }
