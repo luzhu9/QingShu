@@ -3,6 +3,14 @@ import CoreKit
 import ServiceManagement
 
 @MainActor
+struct UpdateControls {
+    var supported: Bool = false
+    var automaticallyChecks: () -> Bool = { false }
+    var setAutomaticallyChecks: (Bool) -> Void = { _ in }
+    var checkNow: () -> Void = {}
+}
+
+@MainActor
 final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     enum Page: String, CaseIterable {
         case general, launcher, shortcuts, permissions, about
@@ -61,6 +69,7 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     private let configURL: URL
     private let usageCount: () -> Int
     private let clearUsage: () -> Void
+    private let updates: UpdateControls
     private var lastHealth: HotkeyHealth?
     private var healthTimer: Timer?
 
@@ -98,7 +107,8 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
          health: @escaping () -> HotkeyHealth = { .noBindings },
          configURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu/config.json"),
          usageCount: @escaping () -> Int = { 0 },
-         clearUsage: @escaping () -> Void = {}) {
+         clearUsage: @escaping () -> Void = {},
+         updates: UpdateControls = UpdateControls()) {
         self.read = read
         self.change = change
         self.suspend = suspend
@@ -107,6 +117,7 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
         self.configURL = configURL
         self.usageCount = usageCount
         self.clearUsage = clearUsage
+        self.updates = updates
 
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 780, height: 610),
@@ -1045,12 +1056,36 @@ final class SettingsPanel: NSPanel, NSSearchFieldDelegate {
     }
 
     private func buildAboutPage() {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let versionText = buildNumber.map { "v\(shortVersion) (\($0))" } ?? "v\(shortVersion)"
+
+        addSectionHeader("版本与更新")
+        var versionRows: [NSView] = [
+            makeInfoRow(title: "当前版本", subtitle: "纯原生 Swift / AppKit 微内核效率工具", trailing: versionText)
+        ]
+        if updates.supported {
+            let checkBtn = ClosureButton(title: "检查更新") { [weak self] in
+                self?.updates.checkNow()
+            }
+            versionRows.append(makeControlRow(title: "检查更新", subtitle: "从 GitHub Releases 获取新版本", control: checkBtn))
+            versionRows.append(makeToggleRow(
+                title: "自动检查更新",
+                subtitle: "在后台定期检查新版本",
+                isOn: updates.automaticallyChecks()
+            ) { [weak self] on in
+                self?.updates.setAutomaticallyChecks(on)
+            })
+        } else {
+            versionRows.append(makeInfoRow(title: "应用更新", subtitle: "自己编译的版本，请用 git pull 后运行安装脚本更新", trailing: "自编译"))
+        }
+        addCard(versionRows)
+
         let revealBtn = NSButton(title: "在访达中显示", target: self, action: #selector(revealConfig))
         revealBtn.bezelStyle = .rounded
 
+        addSectionHeader("配置")
         addCard([
-            makeInfoRow(title: "版本", subtitle: "纯原生 Swift / AppKit 微内核效率工具", trailing: "v\(version)"),
             makeInfoRow(title: "配置文件", subtitle: configURL.path, trailing: "JSON"),
             makeControlRow(title: "本地配置目录", subtitle: "跨平台标准 JSON 格式，随时备份或迁移", control: revealBtn)
         ])

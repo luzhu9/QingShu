@@ -312,6 +312,9 @@ weak var settings: SettingsPanel?
     let menu2 = p.shortcutMenu(for: "launcher.open")
     menu2.performActionForItem(at: menu2.items.map(\.title).firstIndex(of: "清除快捷键")!)
     precondition(config.bindings.isEmpty)
+    p.selectPage(.about)
+    precondition(labels().contains { $0.contains("自己编译的版本，请用 git pull 后运行安装脚本更新") }, "self-built about page should explain git pull updates")
+    precondition(!buttons().contains("检查更新"), "self-built about page must not show Check for Updates button")
     p.close()
 }
 
@@ -321,5 +324,40 @@ autoreleasepool {
     }
     checkSettings()
 }; tick(0.2); precondition(settings == nil, "settings retained after closing")
+
+var autoChecks = true, checkedUpdates = 0
+weak var releaseSettings: SettingsPanel?
+autoreleasepool {
+    manager.show("settings-release") {
+        let p = SettingsPanel(
+            read: { (config, "未监听键盘。菜单栏入口不需要任何权限。") },
+            change: { config = $0; return true },
+            suspend: { suspended = $0 },
+            retry: {},
+            health: { health },
+            updates: UpdateControls(
+                supported: true,
+                automaticallyChecks: { autoChecks },
+                setAutomaticallyChecks: { autoChecks = $0 },
+                checkNow: { checkedUpdates += 1 }
+            )
+        )
+        releaseSettings = p
+        return p
+    }
+    let p = releaseSettings!
+    p.selectPage(.about)
+    let aboutLabels = views(p.contentView!, NSTextField.self).map(\.stringValue)
+    let aboutButtons = views(p.contentView!, NSButton.self)
+    precondition(aboutLabels.contains("当前版本") && aboutLabels.contains("自动检查更新"), "release about page missing update rows")
+    let checkBtn = aboutButtons.first { $0.title == "检查更新" }!
+    checkBtn.performClick(nil)
+    precondition(checkedUpdates == 1, "checkNow callback did not fire")
+    let updateSwitch = views(p.contentView!, NSSwitch.self).last!
+    precondition(updateSwitch.state == .on)
+    updateSwitch.performClick(nil)
+    precondition(!autoChecks, "automatic update toggle did not update binding")
+    p.close()
+}; tick(0.2); precondition(releaseSettings == nil, "release settings retained after closing")
 
 print("PASS: unified launcher + Files section, pinyin xlsx match, lock-file filter, marked-text Return, actions overlay, settings & panel release")

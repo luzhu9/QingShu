@@ -1,13 +1,19 @@
 import AppKit
 import CoreKit
+import Sparkle
 
-@MainActor final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@MainActor final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUStandardUserDriverDelegate {
     private static let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("QingShu")
-    private var item: NSStatusItem?, hotkeyWarning: NSMenuItem?
+    private static var hasUpdateFeed: Bool {
+        guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String else { return false }
+        return !feed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var item: NSStatusItem?, hotkeyWarning: NSMenuItem?, updateMenuItem: NSMenuItem?
     private let panels = PanelManager(), hub = HotkeyHub(), registry = ModuleRegistry()
     private let store = ConfigStore(url: appSupportDir.appendingPathComponent("config.json"))
     private let usageStore = UsageStore(url: appSupportDir.appendingPathComponent("usage.json"))
     private var config = Configuration(), loadError: String?, recording = false
+    private var updaterController: SPUStandardUpdaterController?
 
     private weak var windowLoop: WindowLoop?
     private var invokingHold = false
@@ -17,6 +23,9 @@ import CoreKit
     func applicationDidFinishLaunching(_ notification: Notification) {
         do { config = try store.load() } catch { loadError = error.localizedDescription }
         Theme.applyAppearance(config.appearance)
+        if Self.hasUpdateFeed {
+            updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+        }
 
         registry.register(ModuleDescriptor(id: "launcher", title: "启动器", permissions: [.globalHotkeys], commands: [.init("launcher.open", "打开启动器")], settingsCommand: "core.settings")) { [weak self] in
             ModuleActions(dispatch: { [weak self] _ in self?.showLauncher() }, onStop: { [weak self] in self?.panels.close("launcher") })
@@ -94,6 +103,9 @@ import CoreKit
         } else { status.button?.title = "枢" }
         status.button?.toolTip = "轻枢"; status.button?.setAccessibilityLabel("轻枢")
         apply()
+        if CommandLine.arguments.contains("--check-updates"), updaterController != nil {
+            checkForUpdates()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -127,12 +139,20 @@ import CoreKit
             entry.target = self; entry.representedObject = "window.wheel"
         }
         let settings = menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ","); settings.target = self
+        if updaterController != nil {
+            let update = menu.addItem(withTitle: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: ""); update.target = self; updateMenuItem = update
+        } else {
+            updateMenuItem = nil
+        }
         menu.addItem(.separator()); let quit = menu.addItem(withTitle: "退出轻枢", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); quit.target = NSApp
         item?.menu = menu
         updateHotkeyWarning()
     }
 
-    func menuWillOpen(_ menu: NSMenu) { syncHotkeys() }
+    func menuWillOpen(_ menu: NSMenu) {
+        syncHotkeys()
+        updateMenuItem?.isEnabled = updaterController?.updater.canCheckForUpdates ?? false
+    }
 
     private func hotkeyHealth() -> HotkeyHealth {
         if recording { return .recording }
@@ -212,6 +232,21 @@ import CoreKit
         return "组合键快捷键已可用；「连按修饰键」手势还需要「\(PermissionCenter.controlTitle)」权限。" + conflict
     }
 
+    @objc private func checkForUpdates() {
+        guard let updaterController else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        updaterController.checkForUpdates(nil)
+    }
+
+    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+        guard handleShowingUpdate else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { NSApp.activate(ignoringOtherApps: true) }
+        } else {
+            Task { @MainActor in NSApp.activate(ignoringOtherApps: true) }
+        }
+    }
+
     @objc private func showSettings() {
         panels.show("settings") { [self] in
             SettingsPanel(
@@ -222,7 +257,13 @@ import CoreKit
                 health: { [weak self] in self?.hotkeyHealth() ?? .noBindings },
                 configURL: store.url,
                 usageCount: { [weak self] in self?.usageStore.history.itemCount ?? 0 },
-                clearUsage: { [weak self] in self?.usageStore.clear() }
+                clearUsage: { [weak self] in self?.usageStore.clear() },
+                updates: UpdateControls(
+                    supported: updaterController != nil,
+                    automaticallyChecks: { [weak self] in self?.updaterController?.updater.automaticallyChecksForUpdates ?? false },
+                    setAutomaticallyChecks: { [weak self] on in self?.updaterController?.updater.automaticallyChecksForUpdates = on },
+                    checkNow: { [weak self] in self?.checkForUpdates() }
+                )
             )
         }
     }
