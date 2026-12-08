@@ -52,6 +52,12 @@ bash Scripts/install-signed-app.sh
 
 > **为什么推荐自己编译？** 下载的 App 没有苹果开发者签名，macOS 会拦截，而且每次更新都要重新授权「辅助功能」。自己编译时会用你本机的证书签名，可以免费避开这两个问题。
 
+### 自动更新
+
+- **直接下载版**：从 **0.3.4** 起内置应用内自动更新（菜单栏「检查更新…」或 **设置 → 关于**），会在软件内提示下载、校验证书与 EdDSA 签名并自动重启完成升级。
+- **0.3.3 及更早的下载版**：尚未内置自动更新，请先到 [Releases](https://github.com/luzhu9/QingShu/releases/latest) 手动下载一次 `0.3.4` 或更新版本覆盖安装，之后即可使用应用内更新。
+- **自己编译安装的版本**：默认不启用应用内自动更新（防止被不同签名证书的发布版覆盖导致「辅助功能」授权失效），请继续通过 `git pull` 后运行 `bash Scripts/install-signed-app.sh` 更新。
+
 ## 权限
 
 轻枢只在用到某个功能时才需要对应权限，不用的功能不需要授权。
@@ -103,6 +109,12 @@ bash Scripts/build-app.sh        # 只构建 App 到 out/，不安装
 配置文件在 `~/Library/Application Support/QingShu/config.json`。
 
 如果你有苹果开发者证书（Apple Development 或 Developer ID Application），构建脚本会优先使用它；有多个时用环境变量 `QINGSHU_SIGN_IDENTITY` 指定证书指纹。
+
+### 发布与密钥维护（维护者）
+
+1. **首次准备 EdDSA 公私钥**：运行 `bash Scripts/setup-update-keys.sh`，将输出的公钥写入 `Packaging/update-public-key.txt`（私钥保留在登录钥匙串，切勿提交）。
+2. **立即备份密钥**：运行 `bash Scripts/backup-release-keys.sh <安全备份目录>` 导出「QingShu Local Signing」`.p12` 与 Sparkle EdDSA 私钥并离线加密保存。**这两份密钥任一丢失，都将无法再给现有用户推送应用内更新。**
+3. **演练与发布**：先用 `bash Scripts/release.sh <版本号> --dry-run` 本地验证构建、签名与 `appcast.xml`；确认无误后在干净的 `main` 分支执行 `bash Scripts/release.sh <版本号> --notes-file <发布说明.md>`。
 
 ## 许可
 
