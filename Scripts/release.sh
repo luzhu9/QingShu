@@ -430,7 +430,7 @@ printf '  Zip：%s（%s 字节）\n' "$zip" "$length"
 printf '  签名：%s\n' "$sig_prefix"
 printf '  Appcast：%s\n' "$appcast"
 printf '  发布说明：%s\n' "$notes_file"
-read -r -p "确认更新 Packaging/Info.plist、提交推送到 origin/main 并创建 GitHub Release v$version？[y/N] " confirm
+read -r -p "确认更新 Packaging/Info.plist、提交推送到 origin/main 并创建 GitHub Release v${version}？[y/N] " confirm
 if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
   printf '%s\n' '已取消发布（未改动 Git 仓库，也未创建 Release）。'
   exit 1
